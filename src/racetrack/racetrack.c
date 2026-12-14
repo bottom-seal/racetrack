@@ -745,7 +745,9 @@ static void usage(const char *prog)
             "      shots per probe, then sample each transition band; summary on stderr and to -J\n"
             "  -i  external injector on this serial port, wake on GPIO27\n"
             "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only;\n"
-            "      -K: shots at 0..30 us with racetrack driving the marker, for a logic analyzer\n"
+            "      -K: shots at 0..30 us with racetrack driving the marker, for a logic analyzer;\n"
+            "      -X: arm and collect each shot through the PIO FIFO window instead of firmware calls,\n"
+            "      if the self-test proves it works (else the firmware, as without -X); delays <= 327 us\n"
             "  -W  the spawned cluster's wake timeout (cluster -W; default 20000 us): a LOST cycle ends\n"
             "      after this long instead of 20 ms; does not change the race (the wake comes within ~35 us)\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
@@ -761,13 +763,14 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTAm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAXm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
         case 'A': o->adaptive = 1; break;
         case 'R': o->resolution_ns = strtoll(optarg, NULL, 0); break;
         case 'J': o->summary_path = optarg; break;
         case 'T': o->selftest = 1; break;
+        case 'X': o->pio_direct = 1; break;
         case 'K': o->calibrate = atoi(optarg); break;
         case 'W': o->wake_timeout = optarg; break;
         case 'I':
@@ -790,7 +793,7 @@ static void parse_args(int argc, char **argv, struct options *o)
         default: usage(argv[0]);
         }
     }
-    if ((o->pio == 0) == (o->tty == NULL) || ((o->selftest || o->calibrate) && !o->pio) || o->calibrate < 0)
+    if ((o->pio == 0) == (o->tty == NULL) || ((o->selftest || o->calibrate || o->pio_direct) && !o->pio) || o->calibrate < 0)
         usage(argv[0]);  /* exactly one injector; -T and -K need the PIO one */
     if (o->selftest || o->calibrate)
         return;
@@ -849,7 +852,7 @@ static int pio_injector_start(const struct options *o)
             RP1_PIN_WAKE_PIO, INJ_PIO_WIDTH_NS, INJ_PIO_NS_PER_CYCLE);
     if (o->external)
         fprintf(stderr, "racetrack: -S with -I pio: slm's cluster must run with -w 23\n");
-    if (inj_pio_open(progress) == -1)
+    if (inj_pio_open(progress, o->pio_direct) == -1)
         return -1;
     atexit(inj_pio_close);
     if (rp1_setup_marker() == -1 || inj_pio_selftest() == -1) {

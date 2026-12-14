@@ -33,8 +33,10 @@ enum inj_pio_result {
 
 /* Set up: GET_FEATURE, clean up after a crashed earlier run, claim the SM, load the program at
  * origin 0, drive GPIO23 high and give it to PIO (funcsel 7), start. Needs ThreadCtl(_NTO_TCTL_IO).
- * Setup ops are printed to log. Returns -1 on failure (after undoing what was done). */
-int inj_pio_open(FILE *log);
+ * Setup ops are printed to log. Returns -1 on failure (after undoing what was done).
+ * want_direct (racetrack -X): load the tagged program; the self-test then tries the host-visible
+ * FIFO window and, if it works, arm/wait use it instead of firmware calls. */
+int inj_pio_open(FILE *log, int want_direct);
 
 /* Stop the SM, return GPIO23 to an input with pull-up (gpio-rp1 set 23 ip pu), release the SM and
  * the program. Safe to call more than once and when inj_pio_open() failed. */

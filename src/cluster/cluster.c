@@ -2,8 +2,10 @@
  * cluster: a simulated instrument-cluster display process with a sleep/wake cycle.
  * Each RT_CYCLE message runs one cycle: draw, tear the display down, sleep, wake on the wake pin.
  *
- *   cluster -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms] [-w 27|23]
+ *   cluster -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms] [-w 27|23] [-W wake_timeout_us]
  *
+ * -W: how long a cycle waits for the wake before it reports LOST or NOWAKE (default 20000 us). The
+ *     wake comes at most ~35 us after the marker, so a shorter wait only ends a lost cycle sooner.
  * -w: the wake pin. 27 (default) is the external injector's; 23 is driven by the PIO injector inside
  * RP1 (racetrack -I pio), which owns that pin's function: the cluster then only enables its edge
  * interrupt and does not reconfigure it (rp1_setup_pins()).
@@ -45,7 +47,7 @@
 #include "rt_trace.h"
 
 #define FB_SIZE         (64 * 1024)
-#define WAKE_TIMEOUT_NS (20 * 1000000ULL)
+#define WAKE_TIMEOUT_US 20000u
 #define MAIN_PRIO       20
 #define WAKE_PRIO       30
 #define COLOR_GAUGES    0x20
@@ -57,6 +59,7 @@ enum state { ACTIVE, SLEEPING };
 
 static enum mode mode;
 static unsigned gap1_us = 10, gap2_us = 10;
+static uint64_t wake_timeout_ns = WAKE_TIMEOUT_US * 1000ULL;  /* -W */
 static unsigned demo_ms;  /* -D: startup delay for the demo video, 0 = off */
 static name_attach_t *attach;
 static int chid = -1;  /* RT_CYCLE messages and, in fixed mode, wake pulses */
@@ -180,7 +183,8 @@ static int naive_wait_wake(void)
 {
     struct timespec deadline;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_nsec += (long)WAKE_TIMEOUT_NS;
+    deadline.tv_sec += (time_t)(wake_timeout_ns / 1000000000ULL);
+    deadline.tv_nsec += (long)(wake_timeout_ns % 1000000000ULL);
     deadline.tv_sec += deadline.tv_nsec / 1000000000L;
     deadline.tv_nsec %= 1000000000L;
 
@@ -231,7 +235,7 @@ static uint64_t ns_left(uint64_t deadline_cycles)
  * cycle's timeout is received by serve() before the next RT_CYCLE and cannot satisfy a later cycle. */
 static int fixed_wait_wake(void)
 {
-    uint64_t deadline = ClockCycles() + WAKE_TIMEOUT_NS * rp1_cycles_per_sec() / 1000000000ULL;
+    uint64_t deadline = ClockCycles() + wake_timeout_ns * rp1_cycles_per_sec() / 1000000000ULL;
     for (;;) {
         uint64_t left = ns_left(deadline);
         if (left == 0)
@@ -341,7 +345,7 @@ static void serve(void)
 
 static void usage(const char *prog)
 {
-    fprintf(stderr, "usage: %s -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms] [-w 27|23]\n", prog);
+    fprintf(stderr, "usage: %s -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms] [-w 27|23] [-W wake_timeout_us]\n", prog);
     exit(2);
 }
 
@@ -349,12 +353,17 @@ static void parse_args(int argc, char **argv)
 {
     const char *mode_name = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "m:a:b:D:w:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:a:b:D:w:W:")) != -1) {
         switch (opt) {
         case 'm': mode_name = optarg; break;
         case 'a': gap1_us = (unsigned)strtoul(optarg, NULL, 0); break;
         case 'b': gap2_us = (unsigned)strtoul(optarg, NULL, 0); break;
         case 'D': demo_ms = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'W':
+            wake_timeout_ns = strtoull(optarg, NULL, 0) * 1000ULL;
+            if (wake_timeout_ns == 0)
+                usage(argv[0]);
+            break;
         case 'w':
             if (rp1_set_wake_pin((unsigned)strtoul(optarg, NULL, 0)) == -1)
                 usage(argv[0]);

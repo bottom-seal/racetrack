@@ -8,7 +8,7 @@
  *   racetrack -d -i <tty> | -I pio  [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
  *   racetrack -m naive|fixed -i <tty> | -I pio  -A -s <start_ns> -e <stop_ns> [-t <coarse_step_ns>]
  *             [-r <k>] [-R <resolution_ns>] [-J summary.txt] [-o out.csv] ...
- *   racetrack -I pio -T
+ *   racetrack -I pio -T | -K <shots>
  *
  * -A hunts the zone edges instead of sweeping uniformly (adaptive.c): a coarse pass every -t ns
  * (default 2000), bisection of every change between neighbours down to -R ns (default 50) with -r
@@ -42,6 +42,7 @@
 #include <string.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
+#include <sys/syspage.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -81,6 +82,54 @@ volatile sig_atomic_t stop_requested;
 
 /* Progress and summary lines: stdout, or stderr when the CSV goes to stdout (set in main()). */
 static FILE *progress;
+
+/* Where the time of a sweep or search goes, in ClockCycles (two reads per phase, ~40 ns each):
+ * arm = handing the delay to the injector, cycle = the MsgSend (the cluster's whole cycle; for a
+ * crash: until the kernel fails the send), done = collecting the injector's completion, restart =
+ * respawn and reconnect after a crash. The rest of the wall time is racetrack's own bookkeeping
+ * (search logic, CSV, log lines). */
+enum phase { PH_ARM, PH_CYCLE, PH_DONE, PH_RESTART, PHASES };
+static const char *const phase_names[PHASES] = { "arm", "cycle", "completion", "restart" };
+static struct {
+    uint64_t sum[PHASES], max[PHASES];
+    long n[PHASES];
+    uint64_t cycle_sum[SHOT_RESULTS];  /* the cycle phase per result class */
+    long cycle_n[SHOT_RESULTS];
+} tb;
+
+static void tb_add(enum phase ph, uint64_t t0)
+{
+    uint64_t dt = ClockCycles() - t0;
+    tb.sum[ph] += dt;
+    tb.n[ph]++;
+    if (dt > tb.max[ph])
+        tb.max[ph] = dt;
+}
+
+static double cycles_to_us(uint64_t c)
+{
+    return (double)c * 1e6 / (double)SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+}
+
+static void tb_print(FILE *f, uint64_t wall)
+{
+    uint64_t phases = 0;
+    fprintf(f, "time: %.1f ms wall\n", cycles_to_us(wall) / 1000);
+    for (int ph = 0; ph < PHASES; ph++) {
+        phases += tb.sum[ph];
+        if (tb.n[ph])
+            fprintf(f, "  %-10s %9.1f ms  %5.1f %%  n %4ld  avg %8.1f us  max %8.1f us\n", phase_names[ph],
+                    cycles_to_us(tb.sum[ph]) / 1000, wall ? 100.0 * tb.sum[ph] / wall : 0.0, tb.n[ph],
+                    cycles_to_us(tb.sum[ph] / tb.n[ph]), cycles_to_us(tb.max[ph]));
+    }
+    for (int c = 0; c < SHOT_RESULTS; c++)
+        if (tb.cycle_n[c])
+            fprintf(f, "    cycle %-6s %9.1f ms  n %4ld  avg %8.1f us\n", result_names[c],
+                    cycles_to_us(tb.cycle_sum[c]) / 1000, tb.cycle_n[c], cycles_to_us(tb.cycle_sum[c] / tb.cycle_n[c]));
+    uint64_t rest = wall > phases ? wall - phases : 0;
+    fprintf(f, "  %-10s %9.1f ms  %5.1f %%  (search logic, CSV, log lines)\n", "other", cycles_to_us(rest) / 1000,
+            wall ? 100.0 * rest / wall : 0.0);
+}
 
 static void on_signal(int sig)
 {
@@ -313,9 +362,16 @@ static enum inj_status inj_result(long long delay_ns)
 
 static int cluster_spawn(struct cluster *c, const struct options *o)
 {
-    char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
-                     "-a", (char *)o->gap1, "-b", (char *)o->gap2,
-                     use_pio ? "-w" : NULL, "23", NULL };
+    char *argv[12] = { (char *)o->cluster_path, "-m", (char *)o->mode, "-a", (char *)o->gap1, "-b", (char *)o->gap2 };
+    int argc = 7;
+    if (o->wake_timeout) {
+        argv[argc++] = "-W";
+        argv[argc++] = (char *)o->wake_timeout;
+    }
+    if (use_pio) {
+        argv[argc++] = "-w";
+        argv[argc++] = "23";
+    }
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
      * and cluster_stop() relies on it.
      * The child gets its own process group (pgroup 0 = its pid): in racetrack's group, a Ctrl-C at the
@@ -453,6 +509,7 @@ static void add_restart(struct restarts *r, long long us)
 static int cluster_restart(struct cluster *c, const struct options *o, struct restarts *r)
 {
     pid_t old = c->server;
+    uint64_t t0 = ClockCycles();
     if (c->pid > 0)
         kill(c->pid, SIGKILL);
     cluster_reap(c);
@@ -460,6 +517,7 @@ static int cluster_restart(struct cluster *c, const struct options *o, struct re
     demo_pause(o);
     if (stop_requested || cluster_start(c, o) == -1)
         return -1;
+    tb_add(PH_RESTART, t0);
     long long us = (long long)(now_us() - c->lost_us);
     fprintf(progress, "cluster %d replaced by %d after %lld us\n", old, c->server, us);
     add_restart(r, us);
@@ -484,12 +542,25 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
     rt_cycle_reply_t reply;
 
     memset(s, 0, sizeof *s);
+    uint64_t t0 = ClockCycles();
     inj_arm(delay_ns);
+    tb_add(PH_ARM, t0);
 
+    uint64_t t1 = ClockCycles();
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
+    uint64_t cycle = ClockCycles() - t1;
     if (rc == -1 && errno != EINTR)
         rp1_led_set(0);  /* the cluster is gone: first thing, before waiting for the injector */
+    t0 = ClockCycles();
     s->inj = inj_result(delay_ns);
+    tb_add(PH_DONE, t0);
+    tb.sum[PH_CYCLE] += cycle;
+    tb.n[PH_CYCLE]++;
+    if (cycle > tb.max[PH_CYCLE])
+        tb.max[PH_CYCLE] = cycle;
+    enum shot_result cls = rc == -1 ? SHOT_CRASH : result_from_reply(reply.result);
+    tb.cycle_sum[cls] += cycle;
+    tb.cycle_n[cls]++;
     /* After a stop request a failed send or a missing injector reply says nothing about the race:
      * whatever the errno (EINTR, or ESRCH if the cluster got the signal too), drop the shot. */
     if (stop_requested && (rc == -1 || s->inj == INJ_TIMEOUT))
@@ -627,8 +698,21 @@ int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts
         cluster_stop(&c);
         return -1;
     }
+    memset(&tb, 0, sizeof tb);
+    uint64_t t0 = ClockCycles();
     int rc = o->adaptive ? hunt(&c, o, on_shot, arg, total, restarts) : sweep(&c, o, on_shot, arg, total, restarts);
+    uint64_t wall = ClockCycles() - t0;
     cluster_stop(&c);
+    if (!o->daemon) {
+        tb_print(progress, wall);
+        if (o->adaptive && o->summary_path) {
+            FILE *f = fopen(o->summary_path, "a");
+            if (f) {
+                tb_print(f, wall);
+                fclose(f);
+            }
+        }
+    }
     return rc;
 }
 
@@ -652,15 +736,20 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s -m naive|fixed -i <tty>|-I pio -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
-            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
+            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms] [-W wake_timeout_us]\n"
             "       %s -d -i <tty>|-I pio [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
             "       %s -m naive|fixed -i <tty>|-I pio -A -s <start_ns> -e <stop_ns> [-t coarse_step_ns] [-r k]\n"
             "          [-R resolution_ns] [-J summary.txt] [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
-            "       %s -I pio -T\n"
+            "       %s -I pio -T | -K shots\n"
             "  -A  adaptive: coarse pass every -t ns (2000) x3, bisect each change to -R ns (50) with -r (5)\n"
             "      shots per probe, then sample each transition band; summary on stderr and to -J\n"
             "  -i  external injector on this serial port, wake on GPIO27\n"
-            "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only\n"
+            "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only;\n"
+            "      -K: shots at 0..30 us with racetrack driving the marker, for a logic analyzer;\n"
+            "      -X: arm and collect each shot through the PIO FIFO window instead of firmware calls,\n"
+            "      if the self-test proves it works (else the firmware, as without -X); delays <= 327 us\n"
+            "  -W  the spawned cluster's wake timeout (cluster -W; default 20000 us): a LOST cycle ends\n"
+            "      after this long instead of 20 ms; does not change the race (the wake comes within ~35 us)\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
@@ -674,13 +763,16 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTAm:i:I:s:e:t:r:o:a:b:c:D:R:J:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAXm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
         case 'A': o->adaptive = 1; break;
         case 'R': o->resolution_ns = strtoll(optarg, NULL, 0); break;
         case 'J': o->summary_path = optarg; break;
         case 'T': o->selftest = 1; break;
+        case 'X': o->pio_direct = 1; break;
+        case 'K': o->calibrate = atoi(optarg); break;
+        case 'W': o->wake_timeout = optarg; break;
         case 'I':
             if (strcmp(optarg, "pio") != 0)
                 usage(argv[0]);
@@ -701,9 +793,9 @@ static void parse_args(int argc, char **argv, struct options *o)
         default: usage(argv[0]);
         }
     }
-    if ((o->pio == 0) == (o->tty == NULL) || (o->selftest && !o->pio))
-        usage(argv[0]);  /* exactly one injector; -T needs the PIO one */
-    if (o->selftest)
+    if ((o->pio == 0) == (o->tty == NULL) || ((o->selftest || o->calibrate || o->pio_direct) && !o->pio) || o->calibrate < 0)
+        usage(argv[0]);  /* exactly one injector; -T and -K need the PIO one */
+    if (o->selftest || o->calibrate)
         return;
     if (o->daemon && o->mode == NULL)
         o->mode = "naive";
@@ -760,7 +852,7 @@ static int pio_injector_start(const struct options *o)
             RP1_PIN_WAKE_PIO, INJ_PIO_WIDTH_NS, INJ_PIO_NS_PER_CYCLE);
     if (o->external)
         fprintf(stderr, "racetrack: -S with -I pio: slm's cluster must run with -w 23\n");
-    if (inj_pio_open(progress) == -1)
+    if (inj_pio_open(progress, o->pio_direct) == -1)
         return -1;
     atexit(inj_pio_close);
     if (rp1_setup_marker() == -1 || inj_pio_selftest() == -1) {
@@ -788,6 +880,8 @@ int main(int argc, char **argv)
             return 1;
         if (o.selftest)
             return 0;
+        if (o.calibrate)
+            return inj_pio_calibrate(o.calibrate) == -1;
     } else if (inj_open(o.tty) == -1 || inj_setup() == -1) {
         return 1;
     }

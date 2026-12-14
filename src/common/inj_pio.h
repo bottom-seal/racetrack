@@ -33,8 +33,10 @@ enum inj_pio_result {
 
 /* Set up: GET_FEATURE, clean up after a crashed earlier run, claim the SM, load the program at
  * origin 0, drive GPIO23 high and give it to PIO (funcsel 7), start. Needs ThreadCtl(_NTO_TCTL_IO).
- * Setup ops are printed to log. Returns -1 on failure (after undoing what was done). */
-int inj_pio_open(FILE *log);
+ * Setup ops are printed to log. Returns -1 on failure (after undoing what was done).
+ * want_direct (racetrack -X): load the tagged program; the self-test then tries the host-visible
+ * FIFO window and, if it works, arm/wait use it instead of firmware calls. */
+int inj_pio_open(FILE *log, int want_direct);
 
 /* Stop the SM, return GPIO23 to an input with pull-up (gpio-rp1 set 23 ip pu), release the SM and
  * the program. Safe to call more than once and when inj_pio_open() failed. */
@@ -56,5 +58,11 @@ enum inj_pio_result inj_pio_wait(void);
  * configured as an output (rp1_setup_marker()). Toggles GPIO17 through RIO: no shot may fire while
  * it stays low, each rising edge must fire one. Prints each step to log. Returns 0 on PASS. */
 int inj_pio_selftest(void);
+
+/* For the logic analyzer (marker GPIO17, wake GPIO23): `shots` shots at each of 0, 1, 5, 10, 15, 20
+ * and 30 us, racetrack driving the marker itself (no cluster), 1 ms between shots, 20 ms between
+ * delays. Prints the expected marker-rise -> wake-fall delay of each group. Returns -1 if a shot
+ * could not be armed. */
+int inj_pio_calibrate(int shots);
 
 #endif

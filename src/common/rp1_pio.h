@@ -124,6 +124,8 @@ int rp1_pio_gpio_set_function(struct rp1_pio *p, unsigned gpio, unsigned fn);
 #define RP1_PIO_SET_PINDIRS     4u
 #define RP1_PIO_SET_Y           2u
 #define RP1_PIO_JMP_Y_DEC       4u
+#define RP1_PIO_OUT(dest, n)    ((uint16_t)(0x6000u | ((dest) & 7u) << 5 | ((n) & 0x1fu)))
+#define RP1_PIO_OUT_X           1u
 #define RP1_PIO_PULL_BLOCK      ((uint16_t)0x80a0u)
 #define RP1_PIO_PUSH_BLOCK      ((uint16_t)0x8020u)
 #define RP1_PIO_MOV(dst, src)   ((uint16_t)(0xa000u | ((dst) & 7u) << 5 | ((src) & 7u)))

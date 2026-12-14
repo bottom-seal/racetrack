@@ -42,6 +42,7 @@
 #define SHOT_REPLY_MS      500
 #define SETUP_REPLY_MS     300
 #define ARM_DELAY_US       2000      /* let the injector parse SHOT before the marker rises */
+#define INJ_STEP_NS        8         /* injector delay resolution (racetrack-injector 0.1, 125 MHz) */
 
 extern char **environ;
 
@@ -217,19 +218,41 @@ static int inj_setup(void)
     return 0;
 }
 
-static enum inj_status inj_wait_shot(void)
+/* Throw away anything the injector sent before this shot (a late reply to an earlier one), so it
+ * can't be taken as this shot's reply. */
+static void inj_discard_input(void)
 {
-    char line[256], word[16];
-    if (inj_expect("SHOT ", line, sizeof line, SHOT_REPLY_MS) != 1)
-        return INJ_TIMEOUT;
-    if (sscanf(line, "SHOT %*s %*s %15s", word) == 1) {
+    inj_len = 0;
+    tcflush(inj_fd, TCIFLUSH);
+}
+
+/* Wait for "SHOT <i> <delay_ns> OK|MISS" for this shot. The firmware may round the delay to its
+ * step (step_ns in its INFO line), so an echo within one step counts as this shot's; a reply for
+ * another delay is a late one from an earlier shot and is skipped. */
+static enum inj_status inj_wait_shot(long long delay_ns)
+{
+    uint64_t deadline = now_ms() + SHOT_REPLY_MS;
+    for (;;) {
+        char line[256], word[16];
+        long long echoed;
+        uint64_t now = now_ms();
+        if (now >= deadline || inj_expect("SHOT ", line, sizeof line, (int)(deadline - now)) != 1)
+            return INJ_TIMEOUT;
+        if (sscanf(line, "SHOT %*s %lld %15s", &echoed, word) != 2) {
+            fprintf(stderr, "injector: unexpected '%s'\n", line);
+            return INJ_TIMEOUT;
+        }
+        if (llabs(echoed - delay_ns) >= INJ_STEP_NS) {
+            fprintf(stderr, "injector: ignored '%s' (late, this shot is %lld ns)\n", line, delay_ns);
+            continue;
+        }
         if (strcmp(word, "OK") == 0)
             return INJ_OK;
         if (strcmp(word, "MISS") == 0)
             return INJ_MISS;
+        fprintf(stderr, "injector: unexpected '%s'\n", line);
+        return INJ_TIMEOUT;
     }
-    fprintf(stderr, "injector: unexpected '%s'\n", line);
-    return INJ_TIMEOUT;
 }
 
 /* ---- cluster process ---- */
@@ -375,12 +398,13 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
     rt_cycle_reply_t reply;
 
     memset(s, 0, sizeof *s);
+    inj_discard_input();
     inj_send("SHOT %lld", delay_ns);
     tcdrain(inj_fd);
     usleep(ARM_DELAY_US);
 
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
-    s->inj = inj_wait_shot();
+    s->inj = inj_wait_shot(delay_ns);
     /* After a stop request a failed send or a missing injector reply says nothing about the race:
      * whatever the errno (EINTR, or ESRCH if the cluster got the signal too), drop the shot. */
     if (stop_requested && (rc == -1 || s->inj == INJ_TIMEOUT))

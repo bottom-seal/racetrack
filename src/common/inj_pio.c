@@ -145,8 +145,17 @@ int inj_pio_open(FILE *log)
         rp1_pio_sm_set_pindirs(&pio, INJ_PIO_SM, 1u << WAKE_PIN, 1u << WAKE_PIN) < 0)
         goto fail;
     pin_given = 1;
-    if (rp1_pio_gpio_set_function(&pio, WAKE_PIN, RP1_GPIO_FUNC_PIO) < 0 ||
-        rp1_pio_sm_set_enabled(&pio, INJ_PIO_SM, 1) < 0)
+    uint32_t ctrl_before = rp1_gpio_ctrl(WAKE_PIN);
+    if (rp1_pio_gpio_set_function(&pio, WAKE_PIN, RP1_GPIO_FUNC_PIO) < 0)
+        goto fail;
+    /* GPIO_SET_FUNCTION rewrites all of CTRL, which drops the falling-edge interrupt enable a running
+     * cluster (slm, racetrack -S) set on the pin. Put it back; a cluster we spawn later sets it anyway. */
+    uint32_t ctrl_fw = rp1_gpio_ctrl(WAKE_PIN);
+    if (rp1_wake_edge_rearm(WAKE_PIN) < 0)
+        goto fail;
+    fprintf(log, "inj_pio: GPIO%u CTRL %08x -> %08x (after GPIO_SET_FUNCTION) -> %08x (edge irq re-armed)\n",
+            WAKE_PIN, (unsigned)ctrl_before, (unsigned)ctrl_fw, (unsigned)rp1_gpio_ctrl(WAKE_PIN));
+    if (rp1_pio_sm_set_enabled(&pio, INJ_PIO_SM, 1) < 0)
         goto fail;
     pio.verbose = 0;  /* from here on only failures are printed */
 

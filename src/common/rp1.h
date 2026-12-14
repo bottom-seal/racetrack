@@ -49,6 +49,15 @@ int rp1_wake_irq_route(void);
 /* Route the wake pin's falling edges to RP1_WAKE_IRQ and arm the MSI-X vector. */
 void rp1_wake_irq_enable(void);
 
+/* CTRL register of a bank 0 pin (maps the GPIO block if needed; 0 if it can't). */
+uint32_t rp1_gpio_ctrl(unsigned pin);
+
+/* Set a bank 0 pin's falling-edge interrupt enable again (and clear a stale latched edge), touching
+ * no other CTRL bits. The RP1 firmware's GPIO_SET_FUNCTION rewrites the whole CTRL register, so a
+ * cluster that is already running (under slm) loses its wake interrupt when racetrack -I pio hands
+ * GPIO23 to PIO; this puts it back. Returns -1 if the GPIO block can't be mapped. */
+int rp1_wake_edge_rearm(unsigned pin);
+
 /* Clear the latched wake edge and re-arm the MSI-X vector (IACK). */
 void rp1_wake_ack(void);
 

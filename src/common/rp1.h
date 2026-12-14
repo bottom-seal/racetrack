@@ -22,6 +22,10 @@ int rp1_open(void);
 /* Configure both pins with the BSP's gpio-rp1 tool; marker starts low. */
 int rp1_setup_pins(void);
 
+/* Set RP1_WAKE_IRQ to edge mode in the MIP and the GIC. Call before InterruptAttachEvent() on it,
+ * while the interrupt is still masked. Returns -1 (with a message) if the registers can't be mapped. */
+int rp1_wake_irq_route(void);
+
 /* Route GPIO27 falling edges to RP1_WAKE_IRQ and arm the MSI-X vector. */
 void rp1_wake_irq_enable(void);
 

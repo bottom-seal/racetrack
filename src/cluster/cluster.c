@@ -391,6 +391,8 @@ int main(int argc, char **argv)
     display_map();
     display_draw();
 
+    if (rp1_wake_irq_route() == -1)
+        return 1;
     attach = name_attach(NULL, RT_NAME, 0);
     if (attach == NULL)
         die("name_attach");

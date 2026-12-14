@@ -105,7 +105,7 @@ struct post {
 static double crossing(double h, double d, double q)
 {
     double lo = -9, hi = d + 9;
-    for (int it = 0; it < 48; it++) {
+    for (int it = 0; it < 32; it++) {
         double z = (lo + hi) / 2;
         if (h * phi(z) + (1 - h) * phi(z - d) < q)
             lo = z;
@@ -165,7 +165,10 @@ static void update(struct post *g, double x, int nleft, int nright)
     double s = 0;
     for (int k = 0; k < g->n; k++) {
         double p = p_right(g, &g->c[k]);
-        g->c[k].w *= pow(1 - p, nleft) * pow(p, nright);
+        for (int i = 0; i < nleft; i++)   /* counts are 0 or 1: no pow() */
+            g->c[k].w *= 1 - p;
+        for (int i = 0; i < nright; i++)
+            g->c[k].w *= p;
         s += g->c[k].w;
     }
     int n = 0;

@@ -47,6 +47,11 @@ void ad_defaults(struct ad_params *p)
     p->k = 5;
     p->band_points = 9;
     p->band_shots = 20;
+    p->shots_per_edge = 18;
+    p->se_target_ns = 0;
+    for (int c = 0; c < AD_CLASSES; c++)
+        p->cost_ms[c] = 0;
+    p->quick = 0;
 }
 
 static long long max_ll(long long a, long long b) { return a > b ? a : b; }
@@ -365,9 +370,13 @@ long ad_uniform_shots(const struct ad_params *p)
 
 void ad_print_summary(FILE *f, const struct ad_params *p, const struct ad_result *r)
 {
-    fprintf(f, "adaptive search %lld..%lld ns: coarse step %lld ns x%d, bisect to %lld ns x%d, band %d points x%d%s\n",
-            p->start_ns, p->stop_ns, p->coarse_step_ns, p->coarse_shots, p->resolution_ns, p->k, p->band_points,
-            p->band_shots, r->stopped ? " (STOPPED EARLY: partial result)" : "");
+    if (p->quick)
+        fprintf(f, "quick search %lld..%lld ns: coarse step %lld ns x1, %d placement shots per edge%s\n", p->start_ns,
+                p->stop_ns, p->coarse_step_ns, p->shots_per_edge, r->stopped ? " (STOPPED EARLY: partial result)" : "");
+    else
+        fprintf(f, "adaptive search %lld..%lld ns: coarse step %lld ns x%d, bisect to %lld ns x%d, band %d points x%d%s\n",
+                p->start_ns, p->stop_ns, p->coarse_step_ns, p->coarse_shots, p->resolution_ns, p->k, p->band_points,
+                p->band_shots, r->stopped ? " (STOPPED EARLY: partial result)" : "");
     fprintf(f, "zones (edges at the 50 %% points):\n");
     for (int i = 0; i < r->n_zones; i++)
         fprintf(f, "  %-7s %9lld .. %9lld ns\n", name(p, r->zones[i].cls), r->zones[i].from_ns, r->zones[i].to_ns);

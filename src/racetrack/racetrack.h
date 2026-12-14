@@ -34,6 +34,7 @@ struct options {
     const char *wake_timeout;  /* -W: passed to the spawned cluster as -W (us), NULL = its default */
     unsigned demo_ms;  /* -D: slowed restart for the demo video, 0 = off */
     int adaptive;      /* -A: adaptive search (adaptive.c) instead of the uniform sweep */
+    int quick;         /* -Q: with -A, the quick search (quick.c) */
     long long resolution_ns;   /* -R: bisection target with -A */
     const char *summary_path;  /* -J: also write the -A summary here */
 };

@@ -10,7 +10,7 @@
 
 #include <stdio.h>
 
-#define AD_CLASSES   4    /* a class is a small int 0..AD_CLASSES-1 (racetrack: enum shot_result) */
+#define AD_CLASSES   5    /* a class is a small int 0..AD_CLASSES-1 (racetrack: enum shot_result) */
 #define AD_MAX_EDGES 32
 #define AD_MAX_GRID  33   /* band_points upper limit */
 

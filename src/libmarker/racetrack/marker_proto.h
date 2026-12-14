@@ -18,6 +18,10 @@
 #define RT_NAME           "racetrack-cluster"
 #define RT_NAME_PREFIX    "racetrack-"
 
+/* Set by racetrack for a target it spawns (-P): the wake pin, "23" (PIO injector) or "27"
+ * (external injector). rt_open() reads it when the program does not choose a pin itself. */
+#define RT_WAKE_PIN_ENV   "RACETRACK_WAKE_PIN"
+
 /* Message types start above _IO_MAX (0x1FF, sys/iomsg.h): a name_attach() channel also receives
  * _IO_* messages such as _IO_CONNECT from name_open(). */
 #define RT_CYCLE 0x0400

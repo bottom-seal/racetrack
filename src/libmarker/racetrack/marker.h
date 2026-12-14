@@ -40,9 +40,6 @@
 #define RT_PIN_WAKE_PIO 23u  /* header pin 16, driven by the PIO injector inside RP1 */
 #define RT_PIN_WAKE_EXT 27u  /* header pin 13, the external injector's wake input */
 
-/* Environment variable racetrack sets for a target it spawns with -P: the wake pin (23 or 27). */
-#define RT_WAKE_PIN_ENV "RACETRACK_WAKE_PIN"
-
 /* Pulse code for the wake interrupt delivered as a pulse (rt_wake_attach_pulse()); rt_serve()
  * acknowledges a wake pulse that arrives outside a cycle. */
 #define RT_PULSE_WAKE (_PULSE_CODE_MINAVAIL + 1)

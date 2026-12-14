@@ -24,7 +24,7 @@ $(MARKER_LIB): $(MARKER_OBJS)
 	$(AR) rcs $@ $^
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(MARKER_LIB)
-$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(COMMON_OBJS) \
+$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(COMMON_OBJS) $(OBJ)/libmarker/marker_proto.o \
                   $(OBJ)/common/inj_pio.o $(OBJ)/common/rp1_pio.o $(OBJ)/common/rp1_fw.o
 $(OUT)/racetrack: LDLIBS = -lm
 $(OUT)/pio_blink: $(OBJ)/pio_blink/pio_blink.o $(OBJ)/common/rp1_fw.o $(OBJ)/common/rp1_pio.o

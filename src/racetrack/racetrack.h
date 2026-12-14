@@ -8,10 +8,17 @@
 
 #include <signal.h>
 
-enum shot_result { SHOT_OK, SHOT_LOST, SHOT_NOWAKE, SHOT_CRASH, SHOT_RESULTS };
-enum inj_status { INJ_OK, INJ_MISS, INJ_TIMEOUT, INJ_STATUSES };
+#include "racetrack/marker_proto.h"
 
-extern const char *const result_names[SHOT_RESULTS];
+/* A shot's class is the target's outcome (enum rt_result), CRASH when the target died. Names come
+ * from rt_result_names[]. */
+enum shot_result {
+    SHOT_OK = RT_OK, SHOT_LOST = RT_LOST, SHOT_NOWAKE = RT_NOWAKE, SHOT_CRASH = RT_CRASH,
+    SHOT_CORRUPT = RT_CORRUPT, SHOT_RESULTS = RT_RESULTS
+};
+/* Progress and status lines always show the classes below this; later ones only when they occur. */
+#define SHOT_ALWAYS_SHOWN (SHOT_CRASH + 1)
+enum inj_status { INJ_OK, INJ_MISS, INJ_TIMEOUT, INJ_STATUSES };
 
 /* Set by SIGINT/SIGTERM. */
 extern volatile sig_atomic_t stop_requested;
@@ -23,6 +30,11 @@ struct options {
     const char *gap1;
     const char *gap2;
     const char *cluster_path;
+    const char *target_path;   /* -P: a target program instead of the cluster, NULL = the cluster */
+    char *const *target_args;  /* -P: the arguments after --, passed on to it */
+    int n_target_args;
+    const char *service;       /* -N: the target's service name (default RT_NAME or racetrack-<prog>) */
+    const char *label;         /* "cluster" or the target program's name, for messages */
     long long start_ns, stop_ns, step_ns;
     int repeats;
     int daemon;
@@ -61,7 +73,10 @@ struct restarts {
 /* Called after every recorded shot; a nonzero return ends the sweep. */
 typedef int (*shot_fn)(void *arg, long long delay_ns, const struct shot *s);
 
-/* Starts a cluster in o->mode, sweeps, stops the cluster. With o->external it only connects to the
+/* The CSV mode column: -m, or the target's name if a -P target got no -m. */
+const char *mode_tag(const struct options *o);
+
+/* Starts a cluster in o->mode (or the -P target), sweeps, stops the cluster. With o->external it only connects to the
  * cluster slm runs, reconnects after each crash, and leaves the cluster running at the end.
  * Returns -1 if the cluster did not start, 1 if the sweep ended early, 0 if it ran to the end.
  * restarts may be NULL. */

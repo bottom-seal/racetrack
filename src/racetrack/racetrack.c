@@ -52,7 +52,6 @@
 #include "inj_pio.h"
 #include "racetrack.h"
 #include "rp1.h"
-#include "rt_proto.h"
 
 #define MY_PRIO            15
 #define CONNECT_MS         2000      /* for a cluster we spawned */
@@ -65,13 +64,15 @@
 
 extern char **environ;
 
-const char *const result_names[SHOT_RESULTS] = { "OK", "LOST", "NOWAKE", "CRASH" };
 static const char *const inj_names[INJ_STATUSES] = { "OK", "MISS", "TIMEOUT" };
 
 static int use_pio;     /* -I pio: the PIO injector instead of the serial one */
 static int pio_armed;   /* the current shot's delay reached the PIO SM */
 
+/* The target process: the cluster, or a -P program. */
 struct cluster {
+    const char *name;  /* service name */
+    const char *label; /* "cluster" or the program's name */
     pid_t pid;         /* our child, -1 if none (always -1 with -S) */
     pid_t server;      /* process behind coid, kept after a crash to recognize a stale name */
     int coid;
@@ -124,7 +125,7 @@ static void tb_print(FILE *f, uint64_t wall)
     }
     for (int c = 0; c < SHOT_RESULTS; c++)
         if (tb.cycle_n[c])
-            fprintf(f, "    cycle %-6s %9.1f ms  n %4ld  avg %8.1f us\n", result_names[c],
+            fprintf(f, "    cycle %-6s %9.1f ms  n %4ld  avg %8.1f us\n", rt_result_names[c],
                     cycles_to_us(tb.cycle_sum[c]) / 1000, tb.cycle_n[c], cycles_to_us(tb.cycle_sum[c] / tb.cycle_n[c]));
     uint64_t rest = wall > phases ? wall - phases : 0;
     fprintf(f, "  %-10s %9.1f ms  %5.1f %%  (search logic, CSV, log lines)\n", "other", cycles_to_us(rest) / 1000,
@@ -360,10 +361,31 @@ static enum inj_status inj_result(long long delay_ns)
 
 /* ---- cluster process ---- */
 
-static int cluster_spawn(struct cluster *c, const struct options *o)
+#define MAX_TARGET_ARGS 32
+
+/* A -P target gets -m (if given) and the arguments after --, and its wake pin in the environment
+ * (RT_WAKE_PIN_ENV, read by rt_open()). */
+static const char *spawn_target_args(const struct options *o, char **argv)
 {
-    char *argv[12] = { (char *)o->cluster_path, "-m", (char *)o->mode, "-a", (char *)o->gap1, "-b", (char *)o->gap2 };
-    int argc = 7;
+    int argc = 0;
+    argv[argc++] = (char *)o->target_path;
+    if (o->mode) {
+        argv[argc++] = "-m";
+        argv[argc++] = (char *)o->mode;
+    }
+    for (int i = 0; i < o->n_target_args; i++)
+        argv[argc++] = o->target_args[i];
+    argv[argc] = NULL;
+    setenv(RT_WAKE_PIN_ENV, use_pio ? "23" : "27", 1);
+    return o->target_path;
+}
+
+static const char *spawn_cluster_args(const struct options *o, char **argv)
+{
+    char *fixed[] = { (char *)o->cluster_path, "-m", (char *)o->mode, "-a", (char *)o->gap1, "-b", (char *)o->gap2 };
+    int argc = 0;
+    for (; argc < (int)(sizeof fixed / sizeof fixed[0]); argc++)
+        argv[argc] = fixed[argc];
     if (o->wake_timeout) {
         argv[argc++] = "-W";
         argv[argc++] = (char *)o->wake_timeout;
@@ -372,6 +394,14 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
         argv[argc++] = "-w";
         argv[argc++] = "23";
     }
+    argv[argc] = NULL;
+    return o->cluster_path;
+}
+
+static int cluster_spawn(struct cluster *c, const struct options *o)
+{
+    char *argv[MAX_TARGET_ARGS + 4];
+    const char *path = o->target_path ? spawn_target_args(o, argv) : spawn_cluster_args(o, argv);
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
      * and cluster_stop() relies on it.
      * The child gets its own process group (pgroup 0 = its pid): in racetrack's group, a Ctrl-C at the
@@ -388,11 +418,11 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
     posix_spawn_file_actions_init(&fa);
     if (progress != stdout)
         posix_spawn_file_actions_adddup2(&fa, STDERR_FILENO, STDOUT_FILENO);
-    int rc = posix_spawn(&c->pid, o->cluster_path, &fa, &attr, argv, environ);
+    int rc = posix_spawn(&c->pid, path, &fa, &attr, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
-        fprintf(stderr, "racetrack: spawn %s: %s\n", o->cluster_path, strerror(rc));
+        fprintf(stderr, "racetrack: spawn %s: %s\n", path, strerror(rc));
         return -1;
     }
     return 0;
@@ -412,7 +442,7 @@ static int cluster_connect(struct cluster *c, int timeout_ms)
     uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
     useconds_t pause = 1000;
     while (!stop_requested) {
-        c->coid = name_open(RT_NAME, 0);
+        c->coid = name_open(c->name, 0);
         if (c->coid != -1) {
             pid_t server = server_pid(c->coid);
             if (server == -1 || server != c->server) {
@@ -425,7 +455,7 @@ static int cluster_connect(struct cluster *c, int timeout_ms)
         }
         if (c->pid > 0 && waitpid(c->pid, NULL, WNOHANG) == c->pid) {
             c->pid = -1;
-            fprintf(stderr, "racetrack: cluster exited during startup\n");
+            fprintf(stderr, "racetrack: %s exited during startup\n", c->label);
             return -1;
         }
         if (now_ms() >= deadline)
@@ -433,7 +463,7 @@ static int cluster_connect(struct cluster *c, int timeout_ms)
         usleep(pause);
         pause = pause * 2 < CONNECT_POLL_US ? pause * 2 : CONNECT_POLL_US;
     }
-    fprintf(stderr, "racetrack: cannot connect to '%s'\n", RT_NAME);
+    fprintf(stderr, "racetrack: cannot connect to '%s'\n", c->name);
     return -1;
 }
 
@@ -463,9 +493,10 @@ static void cluster_reap(struct cluster *c)
     if (pid <= 0 || waitpid(pid, &status, 0) != pid)
         return;
     if (WIFSIGNALED(status))
-        fprintf(progress, "cluster %d killed by signal %d (%s)\n", pid, WTERMSIG(status), strsignal(WTERMSIG(status)));
+        fprintf(progress, "%s %d killed by signal %d (%s)\n", c->label, pid, WTERMSIG(status),
+                strsignal(WTERMSIG(status)));
     else if (WIFEXITED(status))
-        fprintf(progress, "cluster %d exited with status %d\n", pid, WEXITSTATUS(status));
+        fprintf(progress, "%s %d exited with status %d\n", c->label, pid, WEXITSTATUS(status));
 }
 
 static void demo_label(const struct options *o)
@@ -519,26 +550,28 @@ static int cluster_restart(struct cluster *c, const struct options *o, struct re
         return -1;
     tb_add(PH_RESTART, t0);
     long long us = (long long)(now_us() - c->lost_us);
-    fprintf(progress, "cluster %d replaced by %d after %lld us\n", old, c->server, us);
+    fprintf(progress, "%s %d replaced by %d after %lld us\n", c->label, old, c->server, us);
     add_restart(r, us);
     return 0;
 }
 
 /* ---- one shot ---- */
 
+/* The target's outcome is the shot's class. CRASH is racetrack's to decide, and a code this racetrack
+ * does not know is counted as NOWAKE, with a warning. */
 static enum shot_result result_from_reply(int32_t result)
 {
-    switch (result) {
-    case RT_OK: return SHOT_OK;
-    case RT_LOST: return SHOT_LOST;
-    default: return SHOT_NOWAKE;
-    }
+    if (result >= 0 && result < RT_RESULTS && result != RT_CRASH)
+        return (enum shot_result)result;
+    fprintf(stderr, "racetrack: target reported outcome %d, which is not a target outcome: counted as NOWAKE\n",
+            (int)result);
+    return SHOT_NOWAKE;
 }
 
 /* Returns -1 if the shot was interrupted by a stop request and should not be recorded. */
 static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
 {
-    rt_cycle_msg_t msg = { .hdr = { .type = RT_CYCLE } };
+    rt_cycle_msg_t msg = rt_cycle_request();
     rt_cycle_reply_t reply;
 
     memset(s, 0, sizeof *s);
@@ -570,17 +603,14 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
         s->result = SHOT_CRASH;
         return 0;
     }
-    s->result = result_from_reply(reply.result);
-    if (reply.t_wake != 0 && reply.cycles_per_sec != 0) {  /* negative = wake before the marker */
-        s->has_pi_delay = 1;
-        s->pi_delay_ns = (long long)((double)((int64_t)(reply.t_wake - reply.t_marker)) * 1e9 / (double)reply.cycles_per_sec);
-    }
+    s->result = cls;
+    s->has_pi_delay = rt_reply_wake_delay_ns(&reply, &s->pi_delay_ns);  /* negative = wake before the marker */
     return 0;
 }
 
 static void write_csv_row(FILE *csv, int shot_no, long long delay_ns, const char *mode, const struct shot *s)
 {
-    fprintf(csv, "%d,%lld,%s,%s,", shot_no, delay_ns, mode, result_names[s->result]);
+    fprintf(csv, "%d,%lld,%s,%s,", shot_no, delay_ns, mode, rt_result_names[s->result]);
     if (s->has_pi_delay)
         fprintf(csv, "%lld", s->pi_delay_ns);
     fprintf(csv, ",%s\n", inj_names[s->inj]);
@@ -588,9 +618,11 @@ static void write_csv_row(FILE *csv, int shot_no, long long delay_ns, const char
 
 static void print_counts(const char *label, const struct counts *n)
 {
-    fprintf(progress, "%s OK %d LOST %d NOWAKE %d CRASH %d | injector MISS %d TIMEOUT %d\n", label,
-            n->result[SHOT_OK], n->result[SHOT_LOST], n->result[SHOT_NOWAKE], n->result[SHOT_CRASH],
-            n->inj[INJ_MISS], n->inj[INJ_TIMEOUT]);
+    fprintf(progress, "%s", label);
+    for (int c = 0; c < SHOT_RESULTS; c++)
+        if (c < SHOT_ALWAYS_SHOWN || n->result[c])
+            fprintf(progress, " %s %d", rt_result_names[c], n->result[c]);
+    fprintf(progress, " | injector MISS %d TIMEOUT %d\n", n->inj[INJ_MISS], n->inj[INJ_TIMEOUT]);
 }
 
 static void add_counts(struct counts *total, const struct counts *n)
@@ -678,7 +710,7 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
     p.k = o->repeats;
     p.resolution_ns = o->resolution_ns;
     p.quantum_ns = use_pio ? INJ_PIO_NS_PER_CYCLE : INJ_STEP_NS;
-    p.names = result_names;
+    p.names = rt_result_names;
     p.log = progress;
     struct hunt h = { c, o, on_shot, arg, total, restarts, 0, NULL, { 0 }, { 0 } };
     if (o->quick) {
@@ -690,6 +722,7 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
         p.cost_ms[SHOT_OK] = 0.2;
         p.cost_ms[SHOT_LOST] = p.cost_ms[SHOT_NOWAKE] = timeout_ms + 0.2;
         p.cost_ms[SHOT_CRASH] = 10.0;
+        p.cost_ms[SHOT_CORRUPT] = 0.2;  /* the target replied, as for OK */
         h.p = &p;
     }
 
@@ -701,7 +734,7 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
         if (f == NULL) {
             fprintf(stderr, "racetrack: open %s: %s\n", o->summary_path, strerror(errno));
         } else {
-            fprintf(f, "racetrack -A%s, mode %s, injector %s\n", o->quick ? " -Q" : "", o->mode, use_pio ? "pio" : o->tty);
+            fprintf(f, "racetrack -A%s, mode %s, injector %s\n", o->quick ? " -Q" : "", mode_tag(o), use_pio ? "pio" : o->tty);
             ad_print_summary(f, &p, &r);
             fclose(f);
         }
@@ -712,7 +745,7 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
 int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total,
               struct restarts *restarts)
 {
-    struct cluster c = { .pid = -1, .server = -1, .coid = -1 };
+    struct cluster c = { .name = o->service, .label = o->label, .pid = -1, .server = -1, .coid = -1 };
     if (cluster_start(&c, o) == -1) {
         cluster_stop(&c);
         return -1;
@@ -759,7 +792,13 @@ static void usage(const char *prog)
             "       %s -d -i <tty>|-I pio [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
             "       %s -m naive|fixed -i <tty>|-I pio -A -s <start_ns> -e <stop_ns> [-t coarse_step_ns] [-r k]\n"
             "          [-R resolution_ns] [-J summary.txt] [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
+            "       %s -P /path/prog [-N service] [-m mode] <injector, sweep or -A options> [-- prog args]\n"
             "       %s -I pio -T | -K shots\n"
+            "  -P  drive this target program (uses libracetrack-marker) instead of the cluster: spawned with\n"
+            "      -m mode if -m is given, then the args after --, wake pin in $RACETRACK_WAKE_PIN;\n"
+            "      respawned after a crash. -a -b -c -W are the cluster's and not used\n"
+            "  -N  the target's service name (default racetrack-<prog name>, or racetrack-cluster);\n"
+            "      with -S: connect to this service under slm\n"
             "  -A  adaptive: coarse pass every -t ns (2000) x3, bisect each change to -R ns (50) with -r (5)\n"
             "      shots per probe, then sample each transition band; summary on stderr and to -J\n"
             "  -Q  with -A: quick search, one shot every -t ns (3000), then -r (18) shots per edge, each\n"
@@ -777,8 +816,39 @@ static void usage(const char *prog)
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
             "      the slm component waits (cluster-naive-demo), give the same value to label the output.\n"
-            "      Restart times then include it; shot results are unaffected\n", prog, prog, prog, prog);
+            "      Restart times then include it; shot results are unaffected\n", prog, prog, prog, prog, prog);
     exit(2);
+}
+
+const char *mode_tag(const struct options *o)
+{
+    return o->mode ? o->mode : o->label;
+}
+
+/* -P / -N: the service name and the label for messages. Without them: the cluster, as always. The
+ * args after -- are only for a -P target. Returns -1 for a bad combination. */
+static int target_names(struct options *o)
+{
+    o->label = "cluster";
+    if (o->target_path == NULL) {
+        if (o->service == NULL)
+            o->service = RT_NAME;
+        else
+            o->label = o->service;
+        return o->n_target_args > 0 ? -1 : 0;
+    }
+    if (o->wake_timeout || o->n_target_args > MAX_TARGET_ARGS)
+        return -1;
+    const char *slash = strrchr(o->target_path, '/');
+    o->label = slash ? slash + 1 : o->target_path;
+    if (o->label[0] == '\0')
+        return -1;
+    if (o->service == NULL) {
+        static char name[64];
+        snprintf(name, sizeof name, "%s%s", RT_NAME_PREFIX, o->label);
+        o->service = name;
+    }
+    return 0;
 }
 
 static void parse_args(int argc, char **argv, struct options *o)
@@ -786,7 +856,7 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTAQXm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAQXm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:P:N:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
         case 'A': o->adaptive = 1; break;
@@ -814,9 +884,15 @@ static void parse_args(int argc, char **argv, struct options *o)
         case 'b': o->gap2 = optarg; break;
         case 'c': o->cluster_path = optarg; break;
         case 'D': o->demo_ms = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'P': o->target_path = optarg; break;
+        case 'N': o->service = optarg; break;
         default: usage(argv[0]);
         }
     }
+    o->target_args = argv + optind;
+    o->n_target_args = argc - optind;
+    if (target_names(o) == -1)
+        usage(argv[0]);
     if ((o->pio == 0) == (o->tty == NULL) || ((o->selftest || o->calibrate || o->pio_direct) && !o->pio) || o->calibrate < 0)
         usage(argv[0]);  /* exactly one injector; -T and -K need the PIO one */
     if (o->selftest || o->calibrate)
@@ -824,6 +900,8 @@ static void parse_args(int argc, char **argv, struct options *o)
     if (o->daemon && o->mode == NULL)
         o->mode = "naive";
     int mode_ok = o->mode && (strcmp(o->mode, "naive") == 0 || strcmp(o->mode, "fixed") == 0);
+    if (o->target_path || o->service)
+        mode_ok = o->mode == NULL || o->mode[0] != '\0';  /* the target's own modes, or none */
     if (!mode_ok || (o->adaptive && o->daemon))
         usage(argv[0]);
     if (o->quick && !o->adaptive)
@@ -917,7 +995,7 @@ int main(int argc, char **argv)
     if (csv == NULL)
         return 1;
 
-    struct csv_out out = { .f = csv, .mode = o.mode };
+    struct csv_out out = { .f = csv, .mode = mode_tag(&o) };
     struct counts total = { 0 };
     struct restarts restarts = { 0 };
     int rc = run_sweep(&o, csv_shot, &out, &total, &restarts);

@@ -60,14 +60,15 @@ stateDiagram-v2
 
 ## What TLC finds
 
-| Run | Rule | Result | Distinct states |
-|-----|------|--------|-----------------|
-| naive | NoCrash | broken (7-state trace) | 25 before stopping |
-| naive | NoLostWake | broken (9-state trace) | 31 before stopping |
-| naive, all paths | both | 32 states in all | 32 |
-| fixed | NoCrash and NoLostWake | both hold, no deadlock | 14 |
+| Run | Rule | Result |
+|-----|------|--------|
+| naive | NoCrash | broken |
+| naive | NoLostWake | broken |
+| fixed | NoCrash and NoLostWake | both hold, no deadlock |
 
-### Naive breaks NoLostWake: the LOST zone (0 to 8 µs)
+`run.sh` prints the number of states TLC explored for each run.
+
+### Naive breaks NoLostWake: the LOST zone
 
 1. Main thread draws, raises the marker, sees no wake, goes into gap 1. The buffer is
    still mapped and `state` is still `ACTIVE`.
@@ -78,25 +79,40 @@ stateDiagram-v2
    The semaphore is zero and nothing will post it.
 4. After 20 ms the wait times out. `wake_pending` is set, so the cycle reports LOST.
 
-This is the measured LOST zone: a wake 0 to 8 µs after the marker lands in gap 1
-(10 µs, `-a`), before `munmap`.
+This is the measured LOST zone, the early part of the sweep: the wake lands in gap 1
+(`-a`), before `munmap`.
 
-### Naive breaks NoCrash: the CRASH zone (9 to 23 µs)
+### Naive breaks NoCrash: the CRASH zone
 
 1. Main thread draws, raises the marker, sees no wake, and releases the buffer
    (`munmap`). It is now in gap 2: buffer unmapped, `state` still `ACTIVE`.
 2. The wake arrives. The interrupt thread sets `wake_pending`, reads `ACTIVE`, and
    draws the splash on the unmapped buffer. The process dies with SIGSEGV.
 
-This is the measured CRASH zone: a wake 9 to 23 µs after the marker lands after
-`munmap` and before `state = SLEEPING`. The zone is longer than gap 2 (10 µs, `-b`)
-because `munmap` itself takes time while the old mapping is already being torn down.
+This is the measured CRASH zone, the later part of the sweep: the wake lands after
+`munmap` has started and before `state = SLEEPING` (gap 2, `-b`). The measured
+zone is wider than gap 2 alone. Two things in the model can add to it: the time
+`munmap` itself takes, and the next finding.
+
+### Naive can also crash on a wake from the LOST zone
+
+The interrupt thread reads `state` and draws the splash in two separate steps. TLC
+finds this order (checked with an extra run that only lets the wake arrive while the
+buffer is still mapped):
+
+1. The wake arrives in gap 1. The interrupt thread sets `wake_pending`.
+2. Main thread releases the buffer before the interrupt thread reads `state`, or
+   between the read and the draw.
+3. The interrupt thread reads `ACTIVE` and draws on the unmapped buffer: SIGSEGV.
+
+So a wake at the end of gap 1 can crash instead of being lost. The border between
+the two zones is not sharp; it depends on which thread wins this race.
 
 ### Fixed keeps both rules
 
 Wherever the wake lands, the kernel only adds a pulse to the queue. No other thread
 touches the buffer, so NoCrash holds. The wait cannot time out while a pulse is
-queued, so NoLostWake holds. TLC explores all 14 states and finds no broken rule and
+queued, so NoLostWake holds. TLC explores every state and finds no broken rule and
 no deadlock.
 
 ## What the model leaves out

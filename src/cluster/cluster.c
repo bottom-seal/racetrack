@@ -48,6 +48,7 @@ enum state { ACTIVE, SLEEPING };
 static enum mode mode;
 static unsigned gap1_us = 10, gap2_us = 10;
 static name_attach_t *attach;
+static int chid = -1;  /* RT_CYCLE messages and, in fixed mode, wake pulses */
 
 static uint8_t *framebuffer;
 static atomic_int state = ACTIVE;
@@ -183,7 +184,7 @@ static int naive_wait_wake(void)
 
 static void fixed_start(void)
 {
-    int coid = ConnectAttach(0, 0, attach->chid, _NTO_SIDE_CHANNEL, 0);
+    int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
     if (coid == -1)
         die("ConnectAttach");
     struct sigevent ev;
@@ -226,7 +227,7 @@ static int fixed_wait_wake(void)
             return 0;
         TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, NULL, &left, NULL);
         union msg msg;
-        int rcvid = MsgReceive(attach->chid, &msg, sizeof msg, NULL);
+        int rcvid = MsgReceive(chid, &msg, sizeof msg, NULL);
         if (rcvid == -1) {
             if (errno == ETIMEDOUT)
                 return 0;
@@ -317,7 +318,7 @@ static void serve(void)
 {
     for (;;) {
         union msg msg;
-        int rcvid = MsgReceive(attach->chid, &msg, sizeof msg, NULL);
+        int rcvid = MsgReceive(chid, &msg, sizeof msg, NULL);
         if (rcvid == -1)
             die("MsgReceive");
         if (rcvid == 0)
@@ -378,6 +379,30 @@ static void set_main_priority(void)
         fprintf(stderr, "cluster: pthread_setschedparam: %s\n", strerror(rc));
 }
 
+/* Message-driven priority inheritance would run each RT_CYCLE at the client's priority (racetrack is
+ * 15), not at MAIN_PRIO, so any thread at 16..20 could preempt the race window. _NTO_CHF_FIXED_PRIORITY
+ * turns that off for this channel. name_attach(NULL, ...) can't take channel flags, so the channel is
+ * made here with the flags name_attach() would set plus FIXED_PRIORITY, and given to name_attach()
+ * through dispatch_create_channel(). Messages and pulses are still received in priority order. */
+static void create_channel(void)
+{
+    chid = ChannelCreate(_NTO_CHF_FIXED_PRIORITY | _NTO_CHF_UNBLOCK | _NTO_CHF_DISCONNECT |
+                         _NTO_CHF_COID_DISCONNECT);
+    if (chid == -1)
+        die("ChannelCreate");
+}
+
+/* Publish the name; racetrack (and slm's waitfor) can connect from here on. */
+static void attach_name(void)
+{
+    dispatch_t *dpp = dispatch_create_channel(chid, 0);
+    if (dpp == NULL)
+        die("dispatch_create_channel");
+    attach = name_attach(dpp, RT_NAME, 0);
+    if (attach == NULL)
+        die("name_attach");
+}
+
 int main(int argc, char **argv)
 {
     parse_args(argc, argv);
@@ -394,9 +419,8 @@ int main(int argc, char **argv)
 
     if (rp1_wake_irq_route() == -1)
         return 1;
-    attach = name_attach(NULL, RT_NAME, 0);
-    if (attach == NULL)
-        die("name_attach");
+    create_channel();
+    attach_name();
 
     if (mode == MODE_NAIVE)
         naive_start();

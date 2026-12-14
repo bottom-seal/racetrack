@@ -15,19 +15,29 @@ PROGRAMS    = $(foreach p,cluster racetrack pio_blink,$(if $(wildcard src/$(p)/$
 all: $(PROGRAMS)
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(COMMON_OBJS)
-$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(COMMON_OBJS) \
+$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(COMMON_OBJS) \
                   $(OBJ)/common/inj_pio.o $(OBJ)/common/rp1_pio.o $(OBJ)/common/rp1_fw.o
+$(OUT)/racetrack: LDLIBS = -lm
 $(OUT)/pio_blink: $(OBJ)/pio_blink/pio_blink.o $(OBJ)/common/rp1_fw.o $(OBJ)/common/rp1_pio.o
 
 $(PROGRAMS):
-	$(CC) $(LDFLAGS) -o $@ $^
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(OBJ)/%.o: src/%.c $(HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# Host-side unit test of the adaptive search (plain gcc, no QNX): a simulated noisy race.
+HOSTCC = gcc
+test-host: build/host/adaptive_test
+	build/host/adaptive_test
+
+build/host/adaptive_test: test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/adaptive.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -o $@ test/adaptive_test.c src/racetrack/adaptive.c -lm
+
 clean:
 	rm -rf build
 
-.PHONY: all clean
+.PHONY: all clean test-host
 .SECONDARY:

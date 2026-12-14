@@ -14,7 +14,10 @@ PROGRAMS    = $(foreach p,cluster racetrack,$(if $(wildcard src/$(p)/$(p).c),$(O
 
 all: $(PROGRAMS)
 
-$(OUT)/%: $(OBJ)/%/%.o $(COMMON_OBJS)
+$(OUT)/cluster: $(OBJ)/cluster/cluster.o $(COMMON_OBJS)
+$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(COMMON_OBJS)
+
+$(PROGRAMS):
 	$(CC) $(LDFLAGS) -o $@ $^
 
 $(OBJ)/%.o: src/%.c $(HEADERS)

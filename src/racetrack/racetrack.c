@@ -363,8 +363,8 @@ static enum inj_status inj_result(long long delay_ns)
 
 #define MAX_TARGET_ARGS 32
 
-/* A -P target gets -m (if given) and the arguments after --, and its wake pin in the environment
- * (RT_WAKE_PIN_ENV, read by rt_open()). */
+/* A -P target gets -m and -W (if given) and the arguments after --, and its wake pin in the
+ * environment (RT_WAKE_PIN_ENV, read by rt_open()). */
 static const char *spawn_target_args(const struct options *o, char **argv)
 {
     int argc = 0;
@@ -372,6 +372,10 @@ static const char *spawn_target_args(const struct options *o, char **argv)
     if (o->mode) {
         argv[argc++] = "-m";
         argv[argc++] = (char *)o->mode;
+    }
+    if (o->wake_timeout) {
+        argv[argc++] = "-W";
+        argv[argc++] = (char *)o->wake_timeout;
     }
     for (int i = 0; i < o->n_target_args; i++)
         argv[argc++] = o->target_args[i];
@@ -400,7 +404,7 @@ static const char *spawn_cluster_args(const struct options *o, char **argv)
 
 static int cluster_spawn(struct cluster *c, const struct options *o)
 {
-    char *argv[MAX_TARGET_ARGS + 4];
+    char *argv[MAX_TARGET_ARGS + 6];
     const char *path = o->target_path ? spawn_target_args(o, argv) : spawn_cluster_args(o, argv);
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
      * and cluster_stop() relies on it.
@@ -795,8 +799,8 @@ static void usage(const char *prog)
             "       %s -P /path/prog [-N service] [-m mode] <injector, sweep or -A options> [-- prog args]\n"
             "       %s -I pio -T | -K shots\n"
             "  -P  drive this target program (uses libracetrack-marker) instead of the cluster: spawned with\n"
-            "      -m mode if -m is given, then the args after --, wake pin in $RACETRACK_WAKE_PIN;\n"
-            "      respawned after a crash. -a -b -c -W are the cluster's and not used\n"
+            "      -m mode and -W us if given, then the args after --, wake pin in $RACETRACK_WAKE_PIN;\n"
+            "      respawned after a crash. -a -b -c are the cluster's and not used\n"
             "  -N  the target's service name (default racetrack-<prog name>, or racetrack-cluster);\n"
             "      with -S: connect to this service under slm\n"
             "  -A  adaptive: coarse pass every -t ns (2000) x3, bisect each change to -R ns (50) with -r (5)\n"
@@ -837,7 +841,7 @@ static int target_names(struct options *o)
             o->label = o->service;
         return o->n_target_args > 0 ? -1 : 0;
     }
-    if (o->wake_timeout || o->n_target_args > MAX_TARGET_ARGS)
+    if (o->n_target_args > MAX_TARGET_ARGS)
         return -1;
     const char *slash = strrchr(o->target_path, '/');
     o->label = slash ? slash + 1 : o->target_path;

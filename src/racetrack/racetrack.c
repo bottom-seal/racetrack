@@ -5,6 +5,9 @@
  *
  *   racetrack -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>
  *             [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]
+ *   racetrack -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]
+ *
+ * With -d it serves /dev/racetrack instead (device.c): write commands, read the status.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -27,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "racetrack.h"
 #include "rt_proto.h"
 
 #define MY_PRIO            15
@@ -37,41 +41,15 @@
 
 extern char **environ;
 
-enum shot_result { SHOT_OK, SHOT_LOST, SHOT_NOWAKE, SHOT_CRASH, SHOT_RESULTS };
-enum inj_status { INJ_OK, INJ_MISS, INJ_TIMEOUT, INJ_STATUSES };
-
-static const char *const result_names[SHOT_RESULTS] = { "OK", "LOST", "NOWAKE", "CRASH" };
+const char *const result_names[SHOT_RESULTS] = { "OK", "LOST", "NOWAKE", "CRASH" };
 static const char *const inj_names[INJ_STATUSES] = { "OK", "MISS", "TIMEOUT" };
-
-struct options {
-    const char *mode;
-    const char *tty;
-    const char *csv_path;
-    const char *gap1;
-    const char *gap2;
-    const char *cluster_path;
-    long long start_ns, stop_ns, step_ns;
-    int repeats;
-};
 
 struct cluster {
     pid_t pid;
     int coid;
 };
 
-struct shot {
-    enum shot_result result;
-    enum inj_status inj;
-    int has_pi_delay;
-    long long pi_delay_ns;
-};
-
-struct counts {
-    int result[SHOT_RESULTS];
-    int inj[INJ_STATUSES];
-};
-
-static volatile sig_atomic_t stop_requested;
+volatile sig_atomic_t stop_requested;
 
 static void on_signal(int sig)
 {
@@ -243,7 +221,16 @@ static int cluster_start(struct cluster *c, const struct options *o)
 {
     char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
                      "-a", (char *)o->gap1, "-b", (char *)o->gap2, NULL };
-    int rc = posix_spawn(&c->pid, o->cluster_path, NULL, NULL, argv, environ);
+    /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
+     * and cluster_stop() relies on it. */
+    posix_spawnattr_t attr;
+    sigset_t none;
+    sigemptyset(&none);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    int rc = posix_spawn(&c->pid, o->cluster_path, NULL, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         fprintf(stderr, "racetrack: spawn %s: %s\n", o->cluster_path, strerror(rc));
         return -1;
@@ -357,30 +344,56 @@ static void add_counts(struct counts *total, const struct counts *n)
         total->inj[i] += n->inj[i];
 }
 
-static void sweep(struct cluster *c, const struct options *o, FILE *csv, struct counts *total)
+/* Returns 1 if the sweep ended early, 0 if it ran to the end. */
+static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
 {
-    int shot_no = 0;
-    for (long long d = o->start_ns; d <= o->stop_ns && !stop_requested; d += o->step_ns) {
+    int stop = 0;
+    for (long long d = o->start_ns; d <= o->stop_ns && !stop && !stop_requested; d += o->step_ns) {
         struct counts n = { 0 };
-        for (int r = 0; r < o->repeats && !stop_requested; r++) {
+        for (int r = 0; r < o->repeats && !stop && !stop_requested; r++) {
             struct shot s;
             if (run_shot(c, d, &s) == -1)
                 break;
-            write_csv_row(csv, ++shot_no, d, o->mode, &s);
             n.result[s.result]++;
             n.inj[s.inj]++;
-            if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(c, o) == -1) {
-                stop_requested = 1;
-                break;
-            }
+            if (on_shot(arg, d, &s))
+                stop = 1;
+            else if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(c, o) == -1)
+                stop = 1;
         }
-        fflush(csv);
         char label[64];
         snprintf(label, sizeof label, "delay %lld ns:", d);
         print_counts(label, &n);
         fflush(stdout);
         add_counts(total, &n);
     }
+    return stop || stop_requested;
+}
+
+int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
+{
+    struct cluster c = { .pid = -1, .coid = -1 };
+    if (cluster_start(&c, o) == -1) {
+        cluster_stop(&c);
+        return -1;
+    }
+    int rc = sweep(&c, o, on_shot, arg, total);
+    cluster_stop(&c);
+    return rc;
+}
+
+struct csv_out {
+    FILE *f;
+    const char *mode;
+    int shot_no;
+};
+
+static int csv_shot(void *arg, long long delay_ns, const struct shot *s)
+{
+    struct csv_out *out = arg;
+    write_csv_row(out->f, ++out->shot_no, delay_ns, out->mode, s);
+    fflush(out->f);
+    return 0;
 }
 
 /* ---- setup ---- */
@@ -389,7 +402,8 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
-            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n", prog);
+            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n"
+            "       %s -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n", prog, prog);
     exit(2);
 }
 
@@ -398,8 +412,9 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "m:i:s:e:t:r:o:a:b:c:")) != -1) {
+    while ((opt = getopt(argc, argv, "dm:i:s:e:t:r:o:a:b:c:")) != -1) {
         switch (opt) {
+        case 'd': o->daemon = 1; break;
         case 'm': o->mode = optarg; break;
         case 'i': o->tty = optarg; break;
         case 's': o->start_ns = strtoll(optarg, NULL, 0); break;
@@ -413,8 +428,12 @@ static void parse_args(int argc, char **argv, struct options *o)
         default: usage(argv[0]);
         }
     }
+    if (o->daemon && o->mode == NULL)
+        o->mode = "naive";
     int mode_ok = o->mode && (strcmp(o->mode, "naive") == 0 || strcmp(o->mode, "fixed") == 0);
-    if (!mode_ok || !o->tty || o->start_ns < 0 || o->stop_ns < o->start_ns || o->step_ns <= 0 || o->repeats <= 0)
+    if (!mode_ok || !o->tty)
+        usage(argv[0]);
+    if (!o->daemon && (o->start_ns < 0 || o->stop_ns < o->start_ns || o->step_ns <= 0 || o->repeats <= 0))
         usage(argv[0]);
 }
 
@@ -456,23 +475,20 @@ int main(int argc, char **argv)
 
     if (inj_open(o.tty) == -1 || inj_setup() == -1)
         return 1;
+    if (o.daemon)
+        return device_run(&o);
     FILE *csv = open_csv(o.csv_path);
     if (csv == NULL)
         return 1;
 
-    struct cluster c = { .pid = -1, .coid = -1 };
-    if (cluster_start(&c, &o) == -1) {
-        cluster_stop(&c);
-        return 1;
-    }
-
+    struct csv_out out = { .f = csv, .mode = o.mode };
     struct counts total = { 0 };
-    sweep(&c, &o, csv, &total);
+    int rc = run_sweep(&o, csv_shot, &out, &total);
+    if (rc == -1)
+        return 1;
 
-    cluster_stop(&c);
-    fflush(csv);
     if (csv != stdout)
         fclose(csv);
-    print_counts(stop_requested ? "stopped, total:" : "done, total:", &total);
+    print_counts(rc ? "stopped, total:" : "done, total:", &total);
     return 0;
 }

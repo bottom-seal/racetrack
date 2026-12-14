@@ -15,7 +15,8 @@ PROGRAMS    = $(foreach p,cluster racetrack pio_blink,$(if $(wildcard src/$(p)/$
 all: $(PROGRAMS)
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(COMMON_OBJS)
-$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(COMMON_OBJS)
+$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(COMMON_OBJS) \
+                  $(OBJ)/common/inj_pio.o $(OBJ)/common/rp1_pio.o $(OBJ)/common/rp1_fw.o
 $(OUT)/pio_blink: $(OBJ)/pio_blink/pio_blink.o $(OBJ)/common/rp1_fw.o $(OBJ)/common/rp1_pio.o
 
 $(PROGRAMS):

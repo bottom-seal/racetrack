@@ -27,6 +27,8 @@ struct options {
     int repeats;
     int daemon;
     int external;  /* -S: slm runs the cluster; only connect and reconnect */
+    int pio;       /* -I pio: PIO injector, wake on GPIO23 */
+    int selftest;  /* -T: only run the PIO injector's self-test */
     unsigned demo_ms;  /* -D: slowed restart for the demo video, 0 = off */
 };
 

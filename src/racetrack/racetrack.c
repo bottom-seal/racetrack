@@ -1,11 +1,16 @@
 /*
  * racetrack: sweeps the wake delay across the cluster's sleep entry and records what happens.
- * For every shot the external injector waits for the GPIO17 marker, fires a GPIO27 wake pulse after
- * delay_ns, and the cluster reports whether it woke up, lost the wake, or crashed.
+ * For every shot the injector waits for the GPIO17 marker, fires a wake pulse after delay_ns, and
+ * the cluster reports whether it woke up, lost the wake, or crashed.
  *
- *   racetrack -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>
+ *   racetrack -m naive|fixed -i <tty> | -I pio  -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>
  *             [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
- *   racetrack -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
+ *   racetrack -d -i <tty> | -I pio  [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
+ *   racetrack -I pio -T
+ *
+ * Injectors: -i <tty> is the external probe on a serial port, which drives GPIO27. -I pio is a PIO
+ * program inside RP1 (src/common/inj_pio.c) that drives GPIO23; the spawned cluster gets -w 23. It
+ * self-tests at startup (does PIO see the marker?); -T runs only the self-test.
  *
  * With -d it serves /dev/racetrack instead (device.c): write commands, read the status.
  * By default racetrack spawns the cluster and respawns it after a crash. With -S slm owns it
@@ -35,6 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "inj_pio.h"
 #include "racetrack.h"
 #include "rp1.h"
 #include "rt_proto.h"
@@ -52,6 +58,9 @@ extern char **environ;
 
 const char *const result_names[SHOT_RESULTS] = { "OK", "LOST", "NOWAKE", "CRASH" };
 static const char *const inj_names[INJ_STATUSES] = { "OK", "MISS", "TIMEOUT" };
+
+static int use_pio;     /* -I pio: the PIO injector instead of the serial one */
+static int pio_armed;   /* the current shot's delay reached the PIO SM */
 
 struct cluster {
     pid_t pid;         /* our child, -1 if none (always -1 with -S) */
@@ -262,12 +271,43 @@ static enum inj_status inj_wait_shot(long long delay_ns)
     }
 }
 
+/* ---- injector backend ---- */
+
+/* Before the cluster's cycle: give the injector this shot's delay. */
+static void inj_arm(long long delay_ns)
+{
+    if (use_pio) {
+        pio_armed = inj_pio_arm(delay_ns) == 0;  /* the SM has the count when this returns */
+        return;
+    }
+    inj_discard_input();
+    inj_send("SHOT %lld", delay_ns);
+    tcdrain(inj_fd);
+    usleep(ARM_DELAY_US);
+}
+
+/* After the cycle. PIO: FIRED -> OK, no marker edge within INJ_PIO_TIMEOUT_MS -> MISS (as the probe's
+ * own TIMEOUT 200 reports MISS), a failed firmware call -> TIMEOUT (as a probe that does not answer). */
+static enum inj_status inj_result(long long delay_ns)
+{
+    if (!use_pio)
+        return inj_wait_shot(delay_ns);
+    if (!pio_armed)
+        return INJ_TIMEOUT;
+    switch (inj_pio_wait()) {
+    case INJ_PIO_FIRED: return INJ_OK;
+    case INJ_PIO_MISS: return INJ_MISS;
+    default: return INJ_TIMEOUT;
+    }
+}
+
 /* ---- cluster process ---- */
 
 static int cluster_spawn(struct cluster *c, const struct options *o)
 {
     char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
-                     "-a", (char *)o->gap1, "-b", (char *)o->gap2, NULL };
+                     "-a", (char *)o->gap1, "-b", (char *)o->gap2,
+                     use_pio ? "-w" : NULL, "23", NULL };
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
      * and cluster_stop() relies on it.
      * The child gets its own process group (pgroup 0 = its pid): in racetrack's group, a Ctrl-C at the
@@ -436,15 +476,12 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
     rt_cycle_reply_t reply;
 
     memset(s, 0, sizeof *s);
-    inj_discard_input();
-    inj_send("SHOT %lld", delay_ns);
-    tcdrain(inj_fd);
-    usleep(ARM_DELAY_US);
+    inj_arm(delay_ns);
 
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
     if (rc == -1 && errno != EINTR)
         rp1_led_set(0);  /* the cluster is gone: first thing, before waiting for the injector */
-    s->inj = inj_wait_shot(delay_ns);
+    s->inj = inj_result(delay_ns);
     /* After a stop request a failed send or a missing injector reply says nothing about the race:
      * whatever the errno (EINTR, or ESRCH if the cluster got the signal too), drop the shot. */
     if (stop_requested && (rc == -1 || s->inj == INJ_TIMEOUT))
@@ -544,14 +581,17 @@ static int csv_shot(void *arg, long long delay_ns, const struct shot *s)
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "usage: %s -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
+            "usage: %s -m naive|fixed -i <tty>|-I pio -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
             "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
-            "       %s -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
+            "       %s -d -i <tty>|-I pio [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
+            "       %s -I pio -T\n"
+            "  -i  external injector on this serial port, wake on GPIO27\n"
+            "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
             "      the slm component waits (cluster-naive-demo), give the same value to label the output.\n"
-            "      Restart times then include it; shot results are unaffected\n", prog, prog);
+            "      Restart times then include it; shot results are unaffected\n", prog, prog, prog);
     exit(2);
 }
 
@@ -560,9 +600,15 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSm:i:s:e:t:r:o:a:b:c:D:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTm:i:I:s:e:t:r:o:a:b:c:D:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
+        case 'T': o->selftest = 1; break;
+        case 'I':
+            if (strcmp(optarg, "pio") != 0)
+                usage(argv[0]);
+            o->pio = 1;
+            break;
         case 'S': o->external = 1; break;
         case 'm': o->mode = optarg; break;
         case 'i': o->tty = optarg; break;
@@ -578,10 +624,14 @@ static void parse_args(int argc, char **argv, struct options *o)
         default: usage(argv[0]);
         }
     }
+    if ((o->pio == 0) == (o->tty == NULL) || (o->selftest && !o->pio))
+        usage(argv[0]);  /* exactly one injector; -T needs the PIO one */
+    if (o->selftest)
+        return;
     if (o->daemon && o->mode == NULL)
         o->mode = "naive";
     int mode_ok = o->mode && (strcmp(o->mode, "naive") == 0 || strcmp(o->mode, "fixed") == 0);
-    if (!mode_ok || !o->tty)
+    if (!mode_ok)
         usage(argv[0]);
     if (!o->daemon && (o->start_ns < 0 || o->stop_ns < o->start_ns || o->step_ns <= 0 || o->repeats <= 0))
         usage(argv[0]);
@@ -616,6 +666,24 @@ static FILE *open_csv(const char *path)
     return csv;
 }
 
+/* -I pio: start the PIO injector, released again at exit, and check that it sees the marker. */
+static int pio_injector_start(const struct options *o)
+{
+    fprintf(progress, "injector: pio (RP1 PIO SM%u, wake GPIO%u, pulse %d ns, step %d ns)\n", INJ_PIO_SM,
+            RP1_PIN_WAKE_PIO, INJ_PIO_WIDTH_NS, INJ_PIO_NS_PER_CYCLE);
+    if (o->external)
+        fprintf(stderr, "racetrack: -S with -I pio: slm's cluster must run with -w 23\n");
+    if (inj_pio_open(progress) == -1)
+        return -1;
+    atexit(inj_pio_close);
+    if (rp1_setup_marker() == -1 || inj_pio_selftest() == -1) {
+        fprintf(stderr, "racetrack: PIO injector self-test failed\n");
+        return -1;
+    }
+    fflush(progress);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     struct options o;
@@ -627,8 +695,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "racetrack: no status LED (cannot map RP1), continuing without it\n");
     demo_label(&o);
 
-    if (inj_open(o.tty) == -1 || inj_setup() == -1)
+    use_pio = o.pio;
+    if (use_pio) {
+        if (pio_injector_start(&o) == -1)
+            return 1;
+        if (o.selftest)
+            return 0;
+    } else if (inj_open(o.tty) == -1 || inj_setup() == -1) {
         return 1;
+    }
     if (o.daemon)
         return device_run(&o);
     FILE *csv = open_csv(o.csv_path);

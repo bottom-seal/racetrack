@@ -66,6 +66,33 @@ Why it is wired this way:
 - The ground wire gives both boards the same reference level.
 - The injector is connected to the Pi, so the whole experiment runs on QNX and needs no PC during a sweep.
 
+### Optional: status LED
+
+Connect GPIO22 (header pin 15) to a resistor (220 Ω to 1 kΩ), the resistor to the LED's long leg, and the LED's short leg to GND (pin 14).
+The LED is on while the cluster is running and off while it is crashed or restarting.
+A normal restart takes about 10 ms, too short to see. To make each crash visible, add `-D 1000` to `racetrack` (or start the `cluster-naive-demo` slm component): the cluster then stays dark for 1 s per crash, and both programs print `DEMO MODE` on every restart.
+
+### Optional: logic analyzer
+
+Any sigrok-supported analyzer works. We used an 8-channel FX2-based one with the `fx2lafw` driver (on Windows, install the WinUSB driver for it with Zadig).
+A Pi header pin takes one jumper, so share each signal through a breadboard row: Pi pin, injector wire and analyzer channel in the same row.
+
+| Analyzer | Signal | Pi header pin |
+|---|---|---|
+| CH1 (D0) | marker | 11 |
+| CH2 (D1) | wake | 13 |
+| CH3 (D2) | LED | 15 |
+| GND | ground | any GND pin |
+
+To check the injector timing, capture at 24 MHz, triggered on the rising edge of CH1, and fire one shot:
+
+```sh
+sigrok-cli -d fx2lafw --config samplerate=24m --samples 1000000 --channels D0,D1,D2 --triggers D0=r --wait-trigger -O csv -o shot.csv
+```
+
+The wake pulse's falling edge on CH2 should come the requested delay after the marker's rising edge on CH1.
+Our measurements are in `results/2026-12-14-analyzer-check.md`.
+
 ## Build the image
 
 1. Clone the repo, then enable the commit hooks once per clone:

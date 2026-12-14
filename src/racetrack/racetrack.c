@@ -58,6 +58,9 @@ struct cluster {
 
 volatile sig_atomic_t stop_requested;
 
+/* Progress and summary lines: stdout, or stderr when the CSV goes to stdout (set in main()). */
+static FILE *progress;
+
 static void on_signal(int sig)
 {
     (void)sig;
@@ -199,7 +202,7 @@ static int inj_configure(const char *cmd, const char *expect)
         fprintf(stderr, "racetrack: injector: %s -> '%s', expected an INFO line with %s\n", cmd, line, expect);
         return -1;
     }
-    printf("injector: %s -> %s\n", cmd, line);
+    fprintf(progress, "injector: %s -> %s\n", cmd, line);
     return 0;
 }
 
@@ -211,7 +214,7 @@ static int inj_setup(void)
         fprintf(stderr, "racetrack: injector did not answer INFO\n");
         return -1;
     }
-    printf("injector: %s\n", line);
+    fprintf(progress, "injector: %s\n", line);
     if (inj_configure("EDGE R", " edge=R ") == -1 || inj_configure("POL L", " pol=L ") == -1 ||
         inj_configure("WIDTH 1000", " width_ns=1000 ") == -1 || inj_configure("TIMEOUT 200", " timeout_ms=200 ") == -1)
         return -1;
@@ -272,7 +275,13 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
     posix_spawnattr_setsigmask(&attr, &none);
     posix_spawnattr_setpgroup(&attr, 0);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETPGROUP);
-    int rc = posix_spawn(&c->pid, o->cluster_path, NULL, &attr, argv, environ);
+    /* When the CSV goes to stdout, the cluster's own messages go to stderr with ours. */
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (progress != stdout)
+        posix_spawn_file_actions_adddup2(&fa, STDERR_FILENO, STDOUT_FILENO);
+    int rc = posix_spawn(&c->pid, o->cluster_path, &fa, &attr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         fprintf(stderr, "racetrack: spawn %s: %s\n", o->cluster_path, strerror(rc));
@@ -340,9 +349,9 @@ static void cluster_reap(struct cluster *c)
     if (pid <= 0 || waitpid(pid, &status, 0) != pid)
         return;
     if (WIFSIGNALED(status))
-        printf("cluster %d killed by signal %d (%s)\n", pid, WTERMSIG(status), strsignal(WTERMSIG(status)));
+        fprintf(progress, "cluster %d killed by signal %d (%s)\n", pid, WTERMSIG(status), strsignal(WTERMSIG(status)));
     else if (WIFEXITED(status))
-        printf("cluster %d exited with status %d\n", pid, WEXITSTATUS(status));
+        fprintf(progress, "cluster %d exited with status %d\n", pid, WEXITSTATUS(status));
 }
 
 static void cluster_stop(struct cluster *c)
@@ -375,7 +384,7 @@ static int cluster_restart(struct cluster *c, const struct options *o, struct re
     if (cluster_start(c, o) == -1)
         return -1;
     long long us = (long long)(now_us() - c->lost_us);
-    printf("cluster %d replaced by %d after %lld us\n", old, c->server, us);
+    fprintf(progress, "cluster %d replaced by %d after %lld us\n", old, c->server, us);
     add_restart(r, us);
     return 0;
 }
@@ -432,9 +441,9 @@ static void write_csv_row(FILE *csv, int shot_no, long long delay_ns, const char
 
 static void print_counts(const char *label, const struct counts *n)
 {
-    printf("%s OK %d LOST %d NOWAKE %d CRASH %d | injector MISS %d TIMEOUT %d\n", label,
-           n->result[SHOT_OK], n->result[SHOT_LOST], n->result[SHOT_NOWAKE], n->result[SHOT_CRASH],
-           n->inj[INJ_MISS], n->inj[INJ_TIMEOUT]);
+    fprintf(progress, "%s OK %d LOST %d NOWAKE %d CRASH %d | injector MISS %d TIMEOUT %d\n", label,
+            n->result[SHOT_OK], n->result[SHOT_LOST], n->result[SHOT_NOWAKE], n->result[SHOT_CRASH],
+            n->inj[INJ_MISS], n->inj[INJ_TIMEOUT]);
 }
 
 static void add_counts(struct counts *total, const struct counts *n)
@@ -466,7 +475,7 @@ static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, vo
         char label[64];
         snprintf(label, sizeof label, "delay %lld ns:", d);
         print_counts(label, &n);
-        fflush(stdout);
+        fflush(progress);
         add_counts(total, &n);
     }
     return stop || stop_requested;
@@ -576,6 +585,7 @@ int main(int argc, char **argv)
 {
     struct options o;
     parse_args(argc, argv, &o);
+    progress = (o.daemon || o.csv_path) ? stdout : stderr;
     install_signal_handlers();
     set_priority();
 
@@ -598,7 +608,7 @@ int main(int argc, char **argv)
         fclose(csv);
     print_counts(rc ? "stopped, total:" : "done, total:", &total);
     if (restarts.n > 0)
-        printf("restart (%s) %d: min %lld avg %lld max %lld us\n", o.external ? "slm" : "racetrack",
-               restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us);
+        fprintf(progress, "restart (%s) %d: min %lld avg %lld max %lld us\n", o.external ? "slm" : "racetrack",
+                restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us);
     return 0;
 }

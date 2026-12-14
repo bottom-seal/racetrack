@@ -42,6 +42,7 @@
 #include <string.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
+#include <sys/syspage.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -81,6 +82,54 @@ volatile sig_atomic_t stop_requested;
 
 /* Progress and summary lines: stdout, or stderr when the CSV goes to stdout (set in main()). */
 static FILE *progress;
+
+/* Where the time of a sweep or search goes, in ClockCycles (two reads per phase, ~40 ns each):
+ * arm = handing the delay to the injector, cycle = the MsgSend (the cluster's whole cycle; for a
+ * crash: until the kernel fails the send), done = collecting the injector's completion, restart =
+ * respawn and reconnect after a crash. The rest of the wall time is racetrack's own bookkeeping
+ * (search logic, CSV, log lines). */
+enum phase { PH_ARM, PH_CYCLE, PH_DONE, PH_RESTART, PHASES };
+static const char *const phase_names[PHASES] = { "arm", "cycle", "completion", "restart" };
+static struct {
+    uint64_t sum[PHASES], max[PHASES];
+    long n[PHASES];
+    uint64_t cycle_sum[SHOT_RESULTS];  /* the cycle phase per result class */
+    long cycle_n[SHOT_RESULTS];
+} tb;
+
+static void tb_add(enum phase ph, uint64_t t0)
+{
+    uint64_t dt = ClockCycles() - t0;
+    tb.sum[ph] += dt;
+    tb.n[ph]++;
+    if (dt > tb.max[ph])
+        tb.max[ph] = dt;
+}
+
+static double cycles_to_us(uint64_t c)
+{
+    return (double)c * 1e6 / (double)SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+}
+
+static void tb_print(FILE *f, uint64_t wall)
+{
+    uint64_t phases = 0;
+    fprintf(f, "time: %.1f ms wall\n", cycles_to_us(wall) / 1000);
+    for (int ph = 0; ph < PHASES; ph++) {
+        phases += tb.sum[ph];
+        if (tb.n[ph])
+            fprintf(f, "  %-10s %9.1f ms  %5.1f %%  n %4ld  avg %8.1f us  max %8.1f us\n", phase_names[ph],
+                    cycles_to_us(tb.sum[ph]) / 1000, wall ? 100.0 * tb.sum[ph] / wall : 0.0, tb.n[ph],
+                    cycles_to_us(tb.sum[ph] / tb.n[ph]), cycles_to_us(tb.max[ph]));
+    }
+    for (int c = 0; c < SHOT_RESULTS; c++)
+        if (tb.cycle_n[c])
+            fprintf(f, "    cycle %-6s %9.1f ms  n %4ld  avg %8.1f us\n", result_names[c],
+                    cycles_to_us(tb.cycle_sum[c]) / 1000, tb.cycle_n[c], cycles_to_us(tb.cycle_sum[c] / tb.cycle_n[c]));
+    uint64_t rest = wall > phases ? wall - phases : 0;
+    fprintf(f, "  %-10s %9.1f ms  %5.1f %%  (search logic, CSV, log lines)\n", "other", cycles_to_us(rest) / 1000,
+            wall ? 100.0 * rest / wall : 0.0);
+}
 
 static void on_signal(int sig)
 {
@@ -453,6 +502,7 @@ static void add_restart(struct restarts *r, long long us)
 static int cluster_restart(struct cluster *c, const struct options *o, struct restarts *r)
 {
     pid_t old = c->server;
+    uint64_t t0 = ClockCycles();
     if (c->pid > 0)
         kill(c->pid, SIGKILL);
     cluster_reap(c);
@@ -460,6 +510,7 @@ static int cluster_restart(struct cluster *c, const struct options *o, struct re
     demo_pause(o);
     if (stop_requested || cluster_start(c, o) == -1)
         return -1;
+    tb_add(PH_RESTART, t0);
     long long us = (long long)(now_us() - c->lost_us);
     fprintf(progress, "cluster %d replaced by %d after %lld us\n", old, c->server, us);
     add_restart(r, us);
@@ -484,12 +535,25 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
     rt_cycle_reply_t reply;
 
     memset(s, 0, sizeof *s);
+    uint64_t t0 = ClockCycles();
     inj_arm(delay_ns);
+    tb_add(PH_ARM, t0);
 
+    uint64_t t1 = ClockCycles();
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
+    uint64_t cycle = ClockCycles() - t1;
     if (rc == -1 && errno != EINTR)
         rp1_led_set(0);  /* the cluster is gone: first thing, before waiting for the injector */
+    t0 = ClockCycles();
     s->inj = inj_result(delay_ns);
+    tb_add(PH_DONE, t0);
+    tb.sum[PH_CYCLE] += cycle;
+    tb.n[PH_CYCLE]++;
+    if (cycle > tb.max[PH_CYCLE])
+        tb.max[PH_CYCLE] = cycle;
+    enum shot_result cls = rc == -1 ? SHOT_CRASH : result_from_reply(reply.result);
+    tb.cycle_sum[cls] += cycle;
+    tb.cycle_n[cls]++;
     /* After a stop request a failed send or a missing injector reply says nothing about the race:
      * whatever the errno (EINTR, or ESRCH if the cluster got the signal too), drop the shot. */
     if (stop_requested && (rc == -1 || s->inj == INJ_TIMEOUT))
@@ -627,8 +691,21 @@ int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts
         cluster_stop(&c);
         return -1;
     }
+    memset(&tb, 0, sizeof tb);
+    uint64_t t0 = ClockCycles();
     int rc = o->adaptive ? hunt(&c, o, on_shot, arg, total, restarts) : sweep(&c, o, on_shot, arg, total, restarts);
+    uint64_t wall = ClockCycles() - t0;
     cluster_stop(&c);
+    if (!o->daemon) {
+        tb_print(progress, wall);
+        if (o->adaptive && o->summary_path) {
+            FILE *f = fopen(o->summary_path, "a");
+            if (f) {
+                tb_print(f, wall);
+                fclose(f);
+            }
+        }
+    }
     return rc;
 }
 

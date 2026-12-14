@@ -25,6 +25,7 @@ struct pins_args      { uint16_t sm, rsvd; uint32_t values, mask; };
 struct enabled_args   { uint16_t mask; uint8_t enable, rsvd; };
 struct fifo_args      { uint16_t sm; uint8_t blocking, rsvd; uint32_t data; };
 struct function_args  { uint16_t gpio, fn; };
+struct fifo_state_args { uint16_t sm; uint8_t tx, rsvd; uint16_t level; uint8_t empty, full; }; /* level..full: OUT, sent as 0 like Linux */
 
 /* Sizes must match the Linux structs, because they are the request lengths the firmware sees. */
 _Static_assert(sizeof(struct program_args) == 68, "add_program args");
@@ -34,6 +35,7 @@ _Static_assert(sizeof(struct clkdiv_args) == 6, "sm_set_clkdiv args");
 _Static_assert(sizeof(struct pins_args) == 12, "sm_set_pins args");
 _Static_assert(sizeof(struct enabled_args) == 4, "sm_set_enabled args");
 _Static_assert(sizeof(struct fifo_args) == 8, "sm_put/get args");
+_Static_assert(sizeof(struct fifo_state_args) == 8, "sm_fifo_state args");
 
 static const char *const op_names[RP1_PIO_OP_COUNT_MIN] = {
     "CAN_ADD_PROGRAM", "ADD_PROGRAM", "REMOVE_PROGRAM", "CLEAR_INSTR_MEM",
@@ -51,48 +53,55 @@ static const char *const op_names[RP1_PIO_OP_COUNT_MIN] = {
 static int pio_call(struct rp1_pio *p, enum rp1_pio_op op, const void *req, unsigned len, uint32_t *data)
 {
     uint32_t resp[2] = {0, 0};
-    printf("PIO %s (fw op %u)\n", op_names[op], p->op_base + op);
+    FILE *log = p->fw->log;
+    if (p->verbose)
+        fprintf(log, "PIO %s (fw op %u)\n", op_names[op], p->op_base + op);
     if (op >= p->op_count) {
-        printf("  -> not offered by this firmware (%u ops)\n", p->op_count);
+        fprintf(log, "PIO %s: not offered by this firmware (%u ops)\n", op_names[op], p->op_count);
         return -1;
     }
     int n = rp1_fw_call(p->fw, (uint16_t)(p->op_base + op), req, len, resp, sizeof(resp), FW_TIMEOUT_MS);
     if (n < 0) {
-        printf("  -> FAILED (%s)\n", n == RP1_FW_TIMEOUT ? "timeout" : "firmware error bit");
+        fprintf(log, "PIO %s -> FAILED (%s)\n", op_names[op], n == RP1_FW_TIMEOUT ? "timeout" : "firmware error bit");
         return n;
     }
     int32_t rc = n >= 4 ? (int32_t)resp[0] : 0;
     if (data) {
         if (n < 8 || rc != 0) {
-            printf("  -> FAILED: %d reply bytes, result %d\n", n, rc);
+            fprintf(log, "PIO %s -> FAILED: %d reply bytes, result %d\n", op_names[op], n, rc);
             return rc < 0 ? rc : -1;
         }
         *data = resp[1];
-        printf("  -> ok, data 0x%08x\n", *data);
+        if (p->verbose)
+            fprintf(log, "  -> ok, data 0x%08x\n", *data);
         return 0;
     }
-    printf("  -> %s: %d reply bytes, result %d\n", rc < 0 ? "FAILED" : "ok", n, rc);
+    if (rc < 0)
+        fprintf(log, "PIO %s -> FAILED: %d reply bytes, result %d\n", op_names[op], n, rc);
+    else if (p->verbose)
+        fprintf(log, "  -> ok: %d reply bytes, result %d\n", n, rc);
     return rc;
 }
 
 int rp1_pio_open(struct rp1_pio *p, struct rp1_fw *fw)
 {
     p->fw = fw;
-    printf("GET_FEATURE 'PIO '\n");
+    p->verbose = 1;
+    fprintf(fw->log, "GET_FEATURE 'PIO '\n");
     if (fw->dry_run) {
         (void)rp1_fw_get_feature(fw, RP1_PIO_FOURCC, &p->op_base, &p->op_count);
         p->op_base = 3;
         p->op_count = 38;
-        printf("  -> dry run: assuming op base %u, %u ops\n", p->op_base, p->op_count);
+        fprintf(fw->log, "  -> dry run: assuming op base %u, %u ops\n", p->op_base, p->op_count);
         return 0;
     }
     if (rp1_fw_get_feature(fw, RP1_PIO_FOURCC, &p->op_base, &p->op_count) < 0) {
-        printf("  -> FAILED: no PIO feature (base %u, count %u)\n", p->op_base, p->op_count);
+        fprintf(fw->log, "  -> FAILED: no PIO feature (base %u, count %u)\n", p->op_base, p->op_count);
         return -1;
     }
-    printf("  -> op base %u, %u ops\n", p->op_base, p->op_count);
+    fprintf(fw->log, "  -> op base %u, %u ops\n", p->op_base, p->op_count);
     if (p->op_count < RP1_PIO_OP_COUNT_MIN) {
-        printf("  firmware offers fewer PIO ops than the %u this code knows; refusing\n", RP1_PIO_OP_COUNT_MIN);
+        fprintf(fw->log, "  firmware offers fewer PIO ops than the %u this code knows; refusing\n", RP1_PIO_OP_COUNT_MIN);
         return -1;
     }
     return 0;
@@ -197,6 +206,23 @@ int rp1_pio_sm_get(struct rp1_pio *p, unsigned sm, uint32_t *data, int blocking)
 {
     struct fifo_args a = { (uint16_t)sm, (uint8_t)(blocking != 0), 0, 0 };
     return pio_call(p, RP1_PIO_SM_GET, &a, sizeof(a), data);
+}
+
+int rp1_pio_sm_fifo_state(struct rp1_pio *p, unsigned sm, int tx, unsigned *level, int *empty, int *full)
+{
+    struct fifo_state_args a = { (uint16_t)sm, (uint8_t)(tx != 0), 0, 0, 0, 0 };
+    uint32_t data = 0;
+    int rc = pio_call(p, RP1_PIO_SM_FIFO_STATE, &a, sizeof(a), &data);
+    if (rc < 0)
+        return rc;
+    /* Reply payload = the args' OUT fields: u16 level, u8 empty, u8 full (little endian). */
+    if (level)
+        *level = data & 0xffffu;
+    if (empty)
+        *empty = (int)((data >> 16) & 0xffu);
+    if (full)
+        *full = (int)((data >> 24) & 0xffu);
+    return 0;
 }
 
 int rp1_pio_gpio_init(struct rp1_pio *p, unsigned gpio)

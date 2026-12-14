@@ -8,6 +8,7 @@
 #define RP1_FW_H
 
 #include <stdint.h>
+#include <stdio.h>
 
 /* Common firmware ops (Linux drivers/firmware/rp1-fw.c, enum rp1_firmware_ops). */
 #define RP1_FW_OP_GET_FIRMWARE_VERSION 1u /* -> 5 x u32 version */
@@ -29,6 +30,7 @@ struct rp1_fw {
     int dry_run;       /* print the messages only; never touch RP1 */
     int verbose;       /* print every request and reply */
     uint32_t last_hdr; /* raw reply header of the last call */
+    FILE *log;         /* where the messages are printed; rp1_fw_open() sets stdout */
 };
 
 /* Map the mailbox registers (needs ThreadCtl(_NTO_TCTL_IO) and root). With dry_run nothing is

@@ -70,6 +70,7 @@ struct rp1_pio {
     struct rp1_fw *fw;
     uint16_t op_base;
     uint16_t op_count;
+    int verbose;  /* print every op (rp1_pio_open() sets 1); 0 prints failures only */
 };
 
 /* GET_FEATURE("PIO "). In dry-run mode assumes op base 3, 38 ops (what this Pi's firmware reports).
@@ -106,6 +107,10 @@ int rp1_pio_sm_set_enabled(struct rp1_pio *p, unsigned sm, int enable);
 int rp1_pio_sm_put(struct rp1_pio *p, unsigned sm, uint32_t data, int blocking);
 int rp1_pio_sm_get(struct rp1_pio *p, unsigned sm, uint32_t *data, int blocking);
 
+/* PIO_SM_FIFO_STATE for the TX (tx = 1) or RX FIFO. Any of level, empty, full may be NULL. Returns 0
+ * or a negative error. Reply layout as Linux rp1_pio_sm_fifo_state(): [0][u16 level, u8 empty, u8 full]. */
+int rp1_pio_sm_fifo_state(struct rp1_pio *p, unsigned sm, int tx, unsigned *level, int *empty, int *full);
+
 int rp1_pio_gpio_init(struct rp1_pio *p, unsigned gpio);
 int rp1_pio_gpio_set_function(struct rp1_pio *p, unsigned gpio, unsigned fn);
 
@@ -117,6 +122,15 @@ int rp1_pio_gpio_set_function(struct rp1_pio *p, unsigned gpio, unsigned fn);
 #define RP1_PIO_SET_PINS        0u
 #define RP1_PIO_SET_X           1u
 #define RP1_PIO_SET_PINDIRS     4u
+#define RP1_PIO_SET_Y           2u
+#define RP1_PIO_JMP_Y_DEC       4u
+#define RP1_PIO_PULL_BLOCK      ((uint16_t)0x80a0u)
+#define RP1_PIO_PUSH_BLOCK      ((uint16_t)0x8020u)
+#define RP1_PIO_MOV(dst, src)   ((uint16_t)(0xa000u | ((dst) & 7u) << 5 | ((src) & 7u)))
+#define RP1_PIO_MOV_X           1u
+#define RP1_PIO_MOV_ISR         6u
+#define RP1_PIO_MOV_OSR         7u
+#define RP1_PIO_WAIT_GPIO(pol, gpio) ((uint16_t)(0x2000u | ((pol) & 1u) << 7 | ((gpio) & 0x1fu)))
 
 /* Config field helpers (piolib include/hardware/regs/proc_pio.h). */
 #define RP1_PIO_CLKDIV(i, f)        ((uint32_t)(i) << 16 | (uint32_t)(f) << 8)

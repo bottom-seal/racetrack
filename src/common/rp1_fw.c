@@ -40,6 +40,7 @@ int rp1_fw_open(struct rp1_fw *fw, int dry_run, int verbose)
     memset(fw, 0, sizeof(*fw));
     fw->dry_run = dry_run;
     fw->verbose = verbose;
+    fw->log = stdout;
     if (dry_run)
         return 0;
     void *sys = mmap_device_memory(NULL, SYSCFG_LEN, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, SYSCFG_PA);
@@ -67,12 +68,12 @@ void rp1_fw_close(struct rp1_fw *fw)
     fw->syscfg = fw->buf = 0;
 }
 
-static void print_words(const char *tag, uint32_t hdr, const uint32_t *w, unsigned bytes)
+static void print_words(FILE *log, const char *tag, uint32_t hdr, const uint32_t *w, unsigned bytes)
 {
-    printf("  %s %08x:", tag, hdr);
+    fprintf(log, "  %s %08x:", tag, hdr);
     for (unsigned i = 0; i < (bytes + 3u) / 4u; i++)
-        printf(" %08x", w[i]);
-    printf("\n");
+        fprintf(log, " %08x", w[i]);
+    fprintf(log, "\n");
 }
 
 static long elapsed_ns(const struct timespec *t0)
@@ -97,7 +98,7 @@ int rp1_fw_call(struct rp1_fw *fw, uint16_t op, const void *req, unsigned req_le
     uint32_t hdr = ((uint32_t)op << 16) | req_len;
 
     if (fw->verbose || fw->dry_run)
-        print_words(fw->dry_run ? "would send" : "send", hdr, words, req_len);
+        print_words(fw->log, fw->dry_run ? "would send" : "send", hdr, words, req_len);
     if (fw->dry_run) {
         if (resp_space)
             memset(resp, 0, resp_space);
@@ -117,7 +118,7 @@ int rp1_fw_call(struct rp1_fw *fw, uint16_t op, const void *req, unsigned req_le
     clock_gettime(CLOCK_MONOTONIC, &t0);
     while (!(in32(fw->syscfg + HOST_EVENTS) & DOORBELL_FW)) {
         if (elapsed_ns(&t0) > (long)timeout_ms * 1000000L) {
-            printf("  op %u: TIMEOUT after %u ms (HOST_EVENTS=0x%08x, buf[0]=0x%08x)\n", op, timeout_ms,
+            fprintf(fw->log, "  op %u: TIMEOUT after %u ms (HOST_EVENTS=0x%08x, buf[0]=0x%08x)\n", op, timeout_ms,
                    in32(fw->syscfg + HOST_EVENTS), in32(fw->buf));
             return RP1_FW_TIMEOUT;
         }
@@ -129,7 +130,7 @@ int rp1_fw_call(struct rp1_fw *fw, uint16_t op, const void *req, unsigned req_le
     uint32_t rc = in32(fw->buf);
     fw->last_hdr = rc;
     if (rc & HDR_ERROR) {
-        printf("  reply %08x: FIRMWARE ERROR (%ld us)\n", rc, ns / 1000);
+        fprintf(fw->log, "  reply %08x: FIRMWARE ERROR (%ld us)\n", rc, ns / 1000);
         return (int)(int32_t)rc;
     }
     unsigned n = rc < resp_space ? rc : resp_space;
@@ -138,8 +139,8 @@ int rp1_fw_call(struct rp1_fw *fw, uint16_t op, const void *req, unsigned req_le
     if (n)
         memcpy(resp, words, n);
     if (fw->verbose) {
-        print_words("reply", rc, words, rc < RP1_FW_MAX_PAYLOAD ? rc : RP1_FW_MAX_PAYLOAD);
-        printf("  (%ld us)\n", ns / 1000);
+        print_words(fw->log, "reply", rc, words, rc < RP1_FW_MAX_PAYLOAD ? rc : RP1_FW_MAX_PAYLOAD);
+        fprintf(fw->log, "  (%ld us)\n", ns / 1000);
     }
     return (int)n;
 }

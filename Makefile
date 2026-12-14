@@ -23,7 +23,7 @@ $(MARKER_LIB): $(MARKER_OBJS)
 	rm -f $@
 	$(AR) rcs $@ $^
 
-$(OUT)/cluster: $(OBJ)/cluster/cluster.o $(COMMON_OBJS)
+$(OUT)/cluster: $(OBJ)/cluster/cluster.o $(MARKER_LIB)
 $(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(COMMON_OBJS) \
                   $(OBJ)/common/inj_pio.o $(OBJ)/common/rp1_pio.o $(OBJ)/common/rp1_fw.o
 $(OUT)/racetrack: LDLIBS = -lm

@@ -1,0 +1,80 @@
+; racetrack-injector timing core (RP2040 PIO).
+; SPDX-License-Identifier: MIT
+;
+; injector: one shot = wait for a marker edge, count a delay, drive a pulse, report "done".
+;   TX FIFO word 1: delay loops D  (delay loop runs D+1 cycles)
+;   TX FIFO word 2: width loops W  (pulse lasts W+2 cycles)
+;   RX FIFO: one word (value unused) after the pulse has ended.
+;   IN base  = marker pin. SET base = inject pin. clkdiv 1 (one instruction per system clock).
+;
+; The SM sees "rising edge" only. Falling-edge triggering inverts the marker input with
+; gpio_set_inover() and pulse polarity inverts the output with gpio_set_outover(), both in the
+; IO mux outside PIO, so the program and its timing are the same for all four combinations.
+; Logical pin value 0 = idle, 1 = active.
+;
+; Cycle accounting, marker edge -> inject edge (all PIO instructions take 1 cycle here: no delay
+; fields, and the only stalls are on the waits and pulls, which all happen before the edge):
+;   2  input synchronizer: every GPIO input to PIO passes a 2-flop synchronizer
+;      (RP2040 datasheet, PIO chapter, INPUT_SYNC_BYPASS register; bypass is left off).
+;   1  "wait 1 pin 0" completes in the cycle it first sees the new level.
+;   1+D  "jmp x-- delay" runs D+1 times (it falls through when X is 0 before the decrement).
+;   1  "set pins, 1" - the pin output register changes at the end of this cycle.
+;   = 5 + D cycles. OVERHEAD_CYCLES = 5 in main.c.
+; The marker is asynchronous to the RP2040 clock, so where it lands inside the sampling cycle adds
+; 0..1 cycle of unavoidable jitter: the output edge follows the marker by (4..5) + D cycles, i.e.
+; 5 + D is the upper bound. Pad/buffer delays (a few ns) are not counted.
+; Pulse: "set pins, 1" (1) + "jmp y-- width" W+1 times + the "set pins, 0" cycle ends it:
+;   the pin is active for W + 2 cycles.
+; X and Y are loaded before the waits, so nothing data-dependent sits between edge and pulse.
+
+.program injector
+.wrap_target
+    pull block              ; delay loops
+    mov x, osr
+    pull block              ; width loops
+    mov y, osr
+    wait 0 pin 0            ; marker must be idle first: fire on an edge, never on a level
+    wait 1 pin 0            ; the edge
+delay:
+    jmp x-- delay
+    set pins, 1             ; pulse starts
+width:
+    jmp y-- width
+    set pins, 0             ; pulse ends
+    push block              ; done flag for the CPU (ISR is 0)
+.wrap
+
+; edge_count: counts every marker edge (both directions) by decrementing X from 0.
+; The CPU sets X = 0, runs the SM, then reads X back (mov isr, x; push) and takes count = -X.
+; The first jmp starts in the state matching the pin's current level, so a pin that is already
+; high is not counted as an edge. JMP pin = marker pin.
+
+.program edge_count
+    jmp pin, high
+.wrap_target
+low:
+    wait 1 pin 0
+    jmp x-- high            ; count the rising edge (falls through to "high" when X was 0)
+high:
+    wait 0 pin 0
+    jmp x-- low             ; count the falling edge
+.wrap
+
+% c-sdk {
+// Default config: clkdiv 1, autopush/autopull off (pull/push are explicit above).
+static inline pio_sm_config injector_config(uint offset, uint marker_pin, uint inject_pin)
+{
+    pio_sm_config c = injector_program_get_default_config(offset);
+    sm_config_set_in_pins(&c, marker_pin);
+    sm_config_set_set_pins(&c, inject_pin, 1);
+    return c;
+}
+
+static inline pio_sm_config edge_count_config(uint offset, uint marker_pin)
+{
+    pio_sm_config c = edge_count_program_get_default_config(offset);
+    sm_config_set_in_pins(&c, marker_pin);
+    sm_config_set_jmp_pin(&c, marker_pin);
+    return c;
+}
+%}

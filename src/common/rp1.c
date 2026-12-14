@@ -185,6 +185,22 @@ void rp1_wake_irq_enable(void)
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
 }
 
+uint32_t rp1_gpio_ctrl(unsigned pin)
+{
+    if (!gpio && !(gpio = map_regs(RP1_IO_BANK0_PA, 0x4000)))
+        return 0;
+    return in32(gpio + GPIO_CTRL(pin));
+}
+
+int rp1_wake_edge_rearm(unsigned pin)
+{
+    if (!gpio && !(gpio = map_regs(RP1_IO_BANK0_PA, 0x4000)))
+        return -1;
+    out32(gpio + RP1_SET + GPIO_CTRL(pin), CTRL_IRQRESET);
+    out32(gpio + RP1_SET + GPIO_CTRL(pin), CTRL_IRQEN_FALLING);
+    return 0;
+}
+
 void rp1_wake_ack(void)
 {
     out32(gpio + RP1_SET + GPIO_CTRL(wake_pin), CTRL_IRQRESET);

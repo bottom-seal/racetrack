@@ -31,6 +31,7 @@ import os
 import statistics
 import sys
 
+sys.dont_write_bytecode = True  # importing latency.py must not leave tools/__pycache__/
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from latency import percentile, read_latencies  # noqa: E402
 

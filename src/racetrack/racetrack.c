@@ -1,0 +1,478 @@
+/*
+ * racetrack: sweeps the wake delay across the cluster's sleep entry and records what happens.
+ * For every shot the external injector waits for the GPIO17 marker, fires a GPIO27 wake pulse after
+ * delay_ns, and the cluster reports whether it woke up, lost the wake, or crashed.
+ *
+ *   racetrack -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>
+ *             [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "rt_proto.h"
+
+#define MY_PRIO            15
+#define CONNECT_TRIES      100       /* x 20 ms = 2 s */
+#define SHOT_REPLY_MS      500
+#define SETUP_REPLY_MS     300
+#define ARM_DELAY_US       2000      /* let the injector parse SHOT before the marker rises */
+
+extern char **environ;
+
+enum shot_result { SHOT_OK, SHOT_LOST, SHOT_NOWAKE, SHOT_CRASH, SHOT_RESULTS };
+enum inj_status { INJ_OK, INJ_MISS, INJ_TIMEOUT, INJ_STATUSES };
+
+static const char *const result_names[SHOT_RESULTS] = { "OK", "LOST", "NOWAKE", "CRASH" };
+static const char *const inj_names[INJ_STATUSES] = { "OK", "MISS", "TIMEOUT" };
+
+struct options {
+    const char *mode;
+    const char *tty;
+    const char *csv_path;
+    const char *gap1;
+    const char *gap2;
+    const char *cluster_path;
+    long long start_ns, stop_ns, step_ns;
+    int repeats;
+};
+
+struct cluster {
+    pid_t pid;
+    int coid;
+};
+
+struct shot {
+    enum shot_result result;
+    enum inj_status inj;
+    int has_pi_delay;
+    long long pi_delay_ns;
+};
+
+struct counts {
+    int result[SHOT_RESULTS];
+    int inj[INJ_STATUSES];
+};
+
+static volatile sig_atomic_t stop_requested;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    stop_requested = 1;
+}
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* ---- injector: line protocol over a serial port ---- */
+
+static int inj_fd = -1;
+static char inj_buf[512];
+static size_t inj_len;
+
+static int inj_open(const char *tty)
+{
+    inj_fd = open(tty, O_RDWR | O_NOCTTY);
+    if (inj_fd == -1) {
+        fprintf(stderr, "racetrack: open %s: %s\n", tty, strerror(errno));
+        return -1;
+    }
+    struct termios t;
+    if (tcgetattr(inj_fd, &t) == -1) {
+        perror("tcgetattr");
+        return -1;
+    }
+    cfmakeraw(&t);
+    cfsetispeed(&t, B115200);
+    cfsetospeed(&t, B115200);
+    if (tcsetattr(inj_fd, TCSANOW, &t) == -1) {
+        perror("tcsetattr");
+        return -1;
+    }
+    tcflush(inj_fd, TCIOFLUSH);
+    return 0;
+}
+
+static int inj_send(const char *fmt, ...)
+{
+    char line[128];
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(line, sizeof line - 1, fmt, ap);
+    va_end(ap);
+    if (len < 0 || len >= (int)sizeof line - 1)
+        return -1;
+    line[len++] = '\n';
+    for (int done = 0; done < len;) {
+        ssize_t n = write(inj_fd, line + done, (size_t)(len - done));
+        if (n == -1) {
+            if (errno == EINTR && !stop_requested)
+                continue;
+            return -1;
+        }
+        done += (int)n;
+    }
+    return 0;
+}
+
+/* Take one complete line out of inj_buf, without the line ending. */
+static int inj_take_line(char *line, size_t size)
+{
+    char *nl = memchr(inj_buf, '\n', inj_len);
+    if (nl == NULL)
+        return 0;
+    size_t len = (size_t)(nl - inj_buf);
+    size_t copy = len < size - 1 ? len : size - 1;
+    memcpy(line, inj_buf, copy);
+    line[copy] = '\0';
+    if (copy > 0 && line[copy - 1] == '\r')
+        line[copy - 1] = '\0';
+    inj_len -= len + 1;
+    memmove(inj_buf, nl + 1, inj_len);
+    return 1;
+}
+
+/* Returns 1 with a line, 0 on timeout, -1 on error or stop request. */
+static int inj_read_line(char *line, size_t size, int timeout_ms)
+{
+    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        if (inj_take_line(line, size))
+            return 1;
+        if (inj_len == sizeof inj_buf)
+            inj_len = 0;  /* overlong garbage without a newline */
+        uint64_t now = now_ms();
+        if (now >= deadline)
+            return 0;
+        struct pollfd pfd = { .fd = inj_fd, .events = POLLIN };
+        int rc = poll(&pfd, 1, (int)(deadline - now));
+        if (rc == -1 && errno != EINTR)
+            return -1;
+        if (stop_requested)
+            return -1;
+        if (rc <= 0)
+            continue;
+        ssize_t n = read(inj_fd, inj_buf + inj_len, sizeof inj_buf - inj_len);
+        if (n > 0)
+            inj_len += (size_t)n;
+    }
+}
+
+static int inj_expect(const char *prefix, char *line, size_t size, int timeout_ms)
+{
+    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        uint64_t now = now_ms();
+        if (now >= deadline)
+            return 0;
+        int rc = inj_read_line(line, size, (int)(deadline - now));
+        if (rc <= 0)
+            return rc;
+        if (strncmp(line, prefix, strlen(prefix)) == 0)
+            return 1;
+        fprintf(stderr, "injector: ignored '%s'\n", line);
+    }
+}
+
+static void inj_configure(const char *cmd)
+{
+    char line[256];
+    inj_send("%s", cmd);
+    if (inj_read_line(line, sizeof line, SETUP_REPLY_MS) == 1)
+        printf("injector: %s -> %s\n", cmd, line);
+    else
+        printf("injector: %s -> (no reply)\n", cmd);
+}
+
+static int inj_setup(void)
+{
+    char line[256];
+    inj_send("INFO");
+    if (inj_expect("INFO", line, sizeof line, 1000) != 1) {
+        fprintf(stderr, "racetrack: injector did not answer INFO\n");
+        return -1;
+    }
+    printf("injector: %s\n", line);
+    inj_configure("EDGE R");
+    inj_configure("POL L");
+    inj_configure("WIDTH 1000");
+    inj_configure("TIMEOUT 200");
+    return 0;
+}
+
+static enum inj_status inj_wait_shot(void)
+{
+    char line[256], word[16];
+    if (inj_expect("SHOT ", line, sizeof line, SHOT_REPLY_MS) != 1)
+        return INJ_TIMEOUT;
+    if (sscanf(line, "SHOT %*s %*s %15s", word) == 1) {
+        if (strcmp(word, "OK") == 0)
+            return INJ_OK;
+        if (strcmp(word, "MISS") == 0)
+            return INJ_MISS;
+    }
+    fprintf(stderr, "injector: unexpected '%s'\n", line);
+    return INJ_TIMEOUT;
+}
+
+/* ---- cluster process ---- */
+
+static int cluster_start(struct cluster *c, const struct options *o)
+{
+    char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
+                     "-a", (char *)o->gap1, "-b", (char *)o->gap2, NULL };
+    int rc = posix_spawn(&c->pid, o->cluster_path, NULL, NULL, argv, environ);
+    if (rc != 0) {
+        fprintf(stderr, "racetrack: spawn %s: %s\n", o->cluster_path, strerror(rc));
+        return -1;
+    }
+    for (int i = 0; i < CONNECT_TRIES && !stop_requested; i++) {
+        c->coid = name_open(RT_NAME, 0);
+        if (c->coid != -1)
+            return 0;
+        if (waitpid(c->pid, NULL, WNOHANG) == c->pid) {
+            c->pid = -1;
+            fprintf(stderr, "racetrack: cluster exited during startup\n");
+            return -1;
+        }
+        usleep(20000);
+    }
+    fprintf(stderr, "racetrack: cannot connect to '%s'\n", RT_NAME);
+    return -1;
+}
+
+static void cluster_reap(struct cluster *c)
+{
+    int status;
+    pid_t pid = c->pid;
+    if (c->coid != -1)
+        name_close(c->coid);
+    c->coid = -1;
+    c->pid = -1;
+    if (pid <= 0 || waitpid(pid, &status, 0) != pid)
+        return;
+    if (WIFSIGNALED(status))
+        printf("cluster %d killed by signal %d (%s)\n", pid, WTERMSIG(status), strsignal(WTERMSIG(status)));
+    else if (WIFEXITED(status))
+        printf("cluster %d exited with status %d\n", pid, WEXITSTATUS(status));
+}
+
+static void cluster_stop(struct cluster *c)
+{
+    if (c->pid > 0)
+        kill(c->pid, SIGTERM);
+    cluster_reap(c);
+}
+
+/* After a failed MsgSend: the cluster is dead (or hung), so make sure, collect it, start a new one. */
+static int cluster_restart(struct cluster *c, const struct options *o)
+{
+    if (c->pid > 0)
+        kill(c->pid, SIGKILL);
+    cluster_reap(c);
+    return cluster_start(c, o);
+}
+
+/* ---- one shot ---- */
+
+static enum shot_result result_from_reply(int32_t result)
+{
+    switch (result) {
+    case RT_OK: return SHOT_OK;
+    case RT_LOST: return SHOT_LOST;
+    default: return SHOT_NOWAKE;
+    }
+}
+
+/* Returns -1 if the shot was interrupted by a stop request and should not be recorded. */
+static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
+{
+    rt_cycle_msg_t msg = { .hdr = { .type = RT_CYCLE } };
+    rt_cycle_reply_t reply;
+
+    memset(s, 0, sizeof *s);
+    inj_send("SHOT %lld", delay_ns);
+    tcdrain(inj_fd);
+    usleep(ARM_DELAY_US);
+
+    int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
+    int send_errno = errno;
+    s->inj = inj_wait_shot();
+    if (rc == -1) {
+        if (send_errno == EINTR && stop_requested)
+            return -1;
+        s->result = SHOT_CRASH;
+        return 0;
+    }
+    s->result = result_from_reply(reply.result);
+    if (reply.t_wake != 0 && reply.cycles_per_sec != 0) {  /* negative = wake before the marker */
+        s->has_pi_delay = 1;
+        s->pi_delay_ns = (long long)((double)((int64_t)(reply.t_wake - reply.t_marker)) * 1e9 / (double)reply.cycles_per_sec);
+    }
+    return 0;
+}
+
+static void write_csv_row(FILE *csv, int shot_no, long long delay_ns, const char *mode, const struct shot *s)
+{
+    fprintf(csv, "%d,%lld,%s,%s,", shot_no, delay_ns, mode, result_names[s->result]);
+    if (s->has_pi_delay)
+        fprintf(csv, "%lld", s->pi_delay_ns);
+    fprintf(csv, ",%s\n", inj_names[s->inj]);
+}
+
+static void print_counts(const char *label, const struct counts *n)
+{
+    printf("%s OK %d LOST %d NOWAKE %d CRASH %d | injector MISS %d TIMEOUT %d\n", label,
+           n->result[SHOT_OK], n->result[SHOT_LOST], n->result[SHOT_NOWAKE], n->result[SHOT_CRASH],
+           n->inj[INJ_MISS], n->inj[INJ_TIMEOUT]);
+}
+
+static void add_counts(struct counts *total, const struct counts *n)
+{
+    for (int i = 0; i < SHOT_RESULTS; i++)
+        total->result[i] += n->result[i];
+    for (int i = 0; i < INJ_STATUSES; i++)
+        total->inj[i] += n->inj[i];
+}
+
+static void sweep(struct cluster *c, const struct options *o, FILE *csv, struct counts *total)
+{
+    int shot_no = 0;
+    for (long long d = o->start_ns; d <= o->stop_ns && !stop_requested; d += o->step_ns) {
+        struct counts n = { 0 };
+        for (int r = 0; r < o->repeats && !stop_requested; r++) {
+            struct shot s;
+            if (run_shot(c, d, &s) == -1)
+                break;
+            write_csv_row(csv, ++shot_no, d, o->mode, &s);
+            n.result[s.result]++;
+            n.inj[s.inj]++;
+            if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(c, o) == -1) {
+                stop_requested = 1;
+                break;
+            }
+        }
+        fflush(csv);
+        char label[64];
+        snprintf(label, sizeof label, "delay %lld ns:", d);
+        print_counts(label, &n);
+        fflush(stdout);
+        add_counts(total, &n);
+    }
+}
+
+/* ---- setup ---- */
+
+static void usage(const char *prog)
+{
+    fprintf(stderr,
+            "usage: %s -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
+            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n", prog);
+    exit(2);
+}
+
+static void parse_args(int argc, char **argv, struct options *o)
+{
+    *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
+                           .start_ns = -1, .stop_ns = -1 };
+    int opt;
+    while ((opt = getopt(argc, argv, "m:i:s:e:t:r:o:a:b:c:")) != -1) {
+        switch (opt) {
+        case 'm': o->mode = optarg; break;
+        case 'i': o->tty = optarg; break;
+        case 's': o->start_ns = strtoll(optarg, NULL, 0); break;
+        case 'e': o->stop_ns = strtoll(optarg, NULL, 0); break;
+        case 't': o->step_ns = strtoll(optarg, NULL, 0); break;
+        case 'r': o->repeats = atoi(optarg); break;
+        case 'o': o->csv_path = optarg; break;
+        case 'a': o->gap1 = optarg; break;
+        case 'b': o->gap2 = optarg; break;
+        case 'c': o->cluster_path = optarg; break;
+        default: usage(argv[0]);
+        }
+    }
+    int mode_ok = o->mode && (strcmp(o->mode, "naive") == 0 || strcmp(o->mode, "fixed") == 0);
+    if (!mode_ok || !o->tty || o->start_ns < 0 || o->stop_ns < o->start_ns || o->step_ns <= 0 || o->repeats <= 0)
+        usage(argv[0]);
+}
+
+static void set_priority(void)
+{
+    struct sched_param param = { .sched_priority = MY_PRIO };
+    int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    if (rc != 0)
+        fprintf(stderr, "racetrack: pthread_setschedparam: %s\n", strerror(rc));
+}
+
+static void install_signal_handlers(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;  /* no SA_RESTART: blocking calls return EINTR */
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+}
+
+static FILE *open_csv(const char *path)
+{
+    FILE *csv = path ? fopen(path, "w") : stdout;
+    if (csv == NULL) {
+        fprintf(stderr, "racetrack: open %s: %s\n", path, strerror(errno));
+        return NULL;
+    }
+    fprintf(csv, "shot,delay_ns,mode,result,pi_delay_ns,injector\n");
+    return csv;
+}
+
+int main(int argc, char **argv)
+{
+    struct options o;
+    parse_args(argc, argv, &o);
+    install_signal_handlers();
+    set_priority();
+
+    if (inj_open(o.tty) == -1 || inj_setup() == -1)
+        return 1;
+    FILE *csv = open_csv(o.csv_path);
+    if (csv == NULL)
+        return 1;
+
+    struct cluster c = { .pid = -1, .coid = -1 };
+    if (cluster_start(&c, &o) == -1) {
+        cluster_stop(&c);
+        return 1;
+    }
+
+    struct counts total = { 0 };
+    sweep(&c, &o, csv, &total);
+
+    cluster_stop(&c);
+    fflush(csv);
+    if (csv != stdout)
+        fclose(csv);
+    print_counts(stop_requested ? "stopped, total:" : "done, total:", &total);
+    return 0;
+}

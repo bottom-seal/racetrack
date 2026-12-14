@@ -1,0 +1,373 @@
+/*
+ * cluster: a simulated instrument-cluster display process with a sleep/wake cycle.
+ * Each RT_CYCLE message runs one cycle: draw, tear the display down, sleep, wake on GPIO27.
+ *
+ *   cluster -m naive|fixed [-a gap1_us] [-b gap2_us]
+ *
+ * naive: a wake-interrupt thread draws a splash and signals only a sleeping main thread, so a wake
+ *        during teardown is lost, or crashes the process when the display buffer is unmapped.
+ * fixed: the kernel turns the wake interrupt into a pulse on the cluster's own channel; it stays
+ *        queued until the main thread receives it, and only the main thread touches the display.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/dispatch.h>
+#include <sys/iomsg.h>
+#include <sys/mman.h>
+#include <sys/neutrino.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "rp1.h"
+#include "rt_proto.h"
+
+#define FB_SIZE         (64 * 1024)
+#define WAKE_TIMEOUT_NS (20 * 1000000ULL)
+#define MAIN_PRIO       20
+#define WAKE_PRIO       30
+#define COLOR_GAUGES    0x20
+#define COLOR_SPLASH    0xff
+#define SPLASH_SIZE     4096
+
+enum mode { MODE_NAIVE, MODE_FIXED };
+enum state { ACTIVE, SLEEPING };
+
+static enum mode mode;
+static unsigned gap1_us = 10, gap2_us = 10;
+static name_attach_t *attach;
+
+static uint8_t *framebuffer;
+static atomic_int state = ACTIVE;
+static atomic_int wake_pending;
+static _Atomic uint64_t t_wake;
+
+static sem_t wake_sem;    /* naive: wake thread -> main thread */
+static sem_t wake_ready;  /* naive: wake thread has attached the interrupt */
+static int fixed_irq_id = -1;
+
+union msg {
+    struct _pulse pulse;
+    rt_hdr_t hdr;
+    rt_cycle_msg_t cycle;
+};
+
+static void die(const char *what)
+{
+    perror(what);
+    exit(1);
+}
+
+/* ---- display ---- */
+
+static void display_map(void)
+{
+    void *p = mmap(NULL, FB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, NOFD, 0);
+    if (p == MAP_FAILED)
+        die("mmap framebuffer");
+    framebuffer = p;
+}
+
+static void display_release(void)
+{
+    munmap(framebuffer, FB_SIZE);
+}
+
+static void display_draw(void)
+{
+    memset(framebuffer, COLOR_GAUGES, FB_SIZE);
+}
+
+static void display_wake_splash(void)
+{
+    memset(framebuffer, COLOR_SPLASH, SPLASH_SIZE);
+}
+
+/* ---- naive mode: interrupt thread ---- */
+
+static void *naive_wake_thread(void *arg)
+{
+    (void)arg;
+    if (ThreadCtl(_NTO_TCTL_IO, 0) == -1)
+        die("ThreadCtl");
+    struct sigevent ev;
+    SIGEV_INTR_INIT(&ev);
+    int id = InterruptAttachEvent(RP1_WAKE_IRQ, &ev, _NTO_INTR_FLAGS_TRK_MSK);
+    if (id == -1)
+        die("InterruptAttachEvent");
+    sem_post(&wake_ready);
+
+    for (;;) {
+        if (InterruptWait(0, NULL) == -1)
+            continue;
+        if (!rp1_wake_edge_latched(NULL)) {  /* another GPIO bank 0 source */
+            rp1_wake_ack();
+            InterruptUnmask(RP1_WAKE_IRQ, id);
+            continue;
+        }
+        rp1_wake_ack();
+        atomic_store(&t_wake, ClockCycles());
+        atomic_store(&wake_pending, 1);
+        if (atomic_load(&state) == SLEEPING)
+            sem_post(&wake_sem);  // RACE: only a sleeper is signalled, a wake before SLEEPING is lost
+        else
+            display_wake_splash();  // RACE: the buffer is unmapped between release and SLEEPING -> SIGSEGV
+        InterruptUnmask(RP1_WAKE_IRQ, id);
+    }
+    return NULL;
+}
+
+static void naive_start(void)
+{
+    sem_init(&wake_sem, 0, 0);
+    sem_init(&wake_ready, 0, 0);
+
+    pthread_attr_t attr;
+    struct sched_param param = { .sched_priority = WAKE_PRIO };
+    pthread_attr_init(&attr);
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+    pthread_attr_setschedparam(&attr, &param);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+    pthread_t tid;
+    int rc = pthread_create(&tid, &attr, naive_wake_thread, NULL);
+    if (rc != 0) {
+        errno = rc;
+        die("pthread_create");
+    }
+    sem_wait(&wake_ready);
+}
+
+static void naive_forget_old_wakes(void)
+{
+    while (sem_trywait(&wake_sem) == 0) {
+    }
+}
+
+static int naive_wait_wake(void)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_nsec += (long)WAKE_TIMEOUT_NS;
+    deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+    deadline.tv_nsec %= 1000000000L;
+
+    while (sem_timedwait_monotonic(&wake_sem, &deadline) == -1) {
+        if (errno == ETIMEDOUT)
+            return 0;
+    }
+    return 1;
+}
+
+/* ---- fixed mode: interrupt as a pulse ---- */
+
+static void fixed_start(void)
+{
+    int coid = ConnectAttach(0, 0, attach->chid, _NTO_SIDE_CHANNEL, 0);
+    if (coid == -1)
+        die("ConnectAttach");
+    struct sigevent ev;
+    SIGEV_PULSE_INIT(&ev, coid, MAIN_PRIO, RT_PULSE_WAKE, 0);
+    fixed_irq_id = InterruptAttachEvent(RP1_WAKE_IRQ, &ev, _NTO_INTR_FLAGS_TRK_MSK);
+    if (fixed_irq_id == -1)
+        die("InterruptAttachEvent");
+}
+
+static void fixed_ack_wake(void)
+{
+    rp1_wake_ack();
+    InterruptUnmask(RP1_WAKE_IRQ, fixed_irq_id);
+}
+
+static void handle_pulse(const struct _pulse *pulse)
+{
+    if (pulse->code == RT_PULSE_WAKE)
+        fixed_ack_wake();  /* a wake outside a cycle: nothing is sleeping */
+    else if (pulse->code == _PULSE_CODE_DISCONNECT)
+        ConnectDetach(pulse->scoid);
+}
+
+static uint64_t ns_left(uint64_t deadline_cycles)
+{
+    uint64_t now = ClockCycles();
+    if (now >= deadline_cycles)
+        return 0;
+    return (deadline_cycles - now) * 1000000000ULL / rp1_cycles_per_sec();
+}
+
+/* The wake pulse has priority MAIN_PRIO, above the racetrack client, so a wake that arrives after a
+ * cycle's timeout is received by serve() before the next RT_CYCLE and cannot satisfy a later cycle. */
+static int fixed_wait_wake(void)
+{
+    uint64_t deadline = ClockCycles() + WAKE_TIMEOUT_NS * rp1_cycles_per_sec() / 1000000000ULL;
+    for (;;) {
+        uint64_t left = ns_left(deadline);
+        if (left == 0)
+            return 0;
+        TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, NULL, &left, NULL);
+        union msg msg;
+        int rcvid = MsgReceive(attach->chid, &msg, sizeof msg, NULL);
+        if (rcvid == -1) {
+            if (errno == ETIMEDOUT)
+                return 0;
+            continue;
+        }
+        if (rcvid > 0) {
+            MsgError(rcvid, EBUSY);
+            continue;
+        }
+        if (msg.pulse.code == RT_PULSE_WAKE && !rp1_wake_edge_latched(NULL)) {
+            fixed_ack_wake();  /* another GPIO bank 0 source */
+            continue;
+        }
+        if (msg.pulse.code == RT_PULSE_WAKE) {
+            atomic_store(&t_wake, ClockCycles());  /* receipt time, not interrupt time */
+            atomic_store(&wake_pending, 1);
+            fixed_ack_wake();
+            return 1;
+        }
+        handle_pulse(&msg.pulse);
+    }
+}
+
+/* ---- one sleep/wake cycle ---- */
+
+static void wake_up(void)
+{
+    display_map();
+    atomic_store(&state, ACTIVE);
+    display_draw();
+}
+
+static rt_cycle_reply_t run_cycle(void)
+{
+    rt_cycle_reply_t reply = { .result = RT_OK, .cycles_per_sec = rp1_cycles_per_sec() };
+    atomic_store(&wake_pending, 0);
+    atomic_store(&t_wake, 0);
+    if (mode == MODE_NAIVE)
+        naive_forget_old_wakes();
+
+    atomic_store(&state, ACTIVE);
+    display_draw();
+
+    rp1_marker_set(1);
+    reply.t_marker = ClockCycles();
+    if (atomic_load(&wake_pending)) {
+        rp1_marker_set(0);
+        reply.t_wake = atomic_load(&t_wake);
+        return reply;
+    }
+    rp1_spin_us(gap1_us);  /* phase A: stop renderer */
+    display_release();
+    rp1_spin_us(gap2_us);  /* phase B: panel power-down */
+    atomic_store(&state, SLEEPING);
+    rp1_marker_set(0);
+
+    int woke = (mode == MODE_NAIVE) ? naive_wait_wake() : fixed_wait_wake();
+    if (!woke)
+        reply.result = atomic_load(&wake_pending) ? RT_LOST : RT_NOWAKE;
+    wake_up();
+    reply.t_wake = atomic_load(&t_wake);
+    return reply;
+}
+
+/* ---- server ---- */
+
+static void handle_message(int rcvid, const union msg *msg)
+{
+    if (msg->hdr.type == _IO_CONNECT) {
+        MsgReply(rcvid, EOK, NULL, 0);
+    } else if (msg->hdr.type == RT_CYCLE) {
+        rt_cycle_reply_t reply = run_cycle();
+        MsgReply(rcvid, EOK, &reply, sizeof reply);
+    } else {
+        MsgError(rcvid, ENOSYS);
+    }
+}
+
+static void serve(void)
+{
+    for (;;) {
+        union msg msg;
+        int rcvid = MsgReceive(attach->chid, &msg, sizeof msg, NULL);
+        if (rcvid == -1)
+            die("MsgReceive");
+        if (rcvid == 0)
+            handle_pulse(&msg.pulse);
+        else
+            handle_message(rcvid, &msg);
+    }
+}
+
+static void usage(const char *prog)
+{
+    fprintf(stderr, "usage: %s -m naive|fixed [-a gap1_us] [-b gap2_us]\n", prog);
+    exit(2);
+}
+
+static void parse_args(int argc, char **argv)
+{
+    const char *mode_name = NULL;
+    int opt;
+    while ((opt = getopt(argc, argv, "m:a:b:")) != -1) {
+        switch (opt) {
+        case 'm': mode_name = optarg; break;
+        case 'a': gap1_us = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'b': gap2_us = (unsigned)strtoul(optarg, NULL, 0); break;
+        default: usage(argv[0]);
+        }
+    }
+    if (mode_name && strcmp(mode_name, "naive") == 0)
+        mode = MODE_NAIVE;
+    else if (mode_name && strcmp(mode_name, "fixed") == 0)
+        mode = MODE_FIXED;
+    else
+        usage(argv[0]);
+}
+
+static void set_main_priority(void)
+{
+    struct sched_param param = { .sched_priority = MAIN_PRIO };
+    int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    if (rc != 0)
+        fprintf(stderr, "cluster: pthread_setschedparam: %s\n", strerror(rc));
+}
+
+int main(int argc, char **argv)
+{
+    parse_args(argc, argv);
+    set_main_priority();
+    if (ThreadCtl(_NTO_TCTL_IO, 0) == -1)
+        die("ThreadCtl");
+    if (rp1_open() == -1)
+        return 1;
+    rp1_setup_pins();
+
+    display_map();
+    display_draw();
+
+    attach = name_attach(NULL, RT_NAME, 0);
+    if (attach == NULL)
+        die("name_attach");
+
+    if (mode == MODE_NAIVE)
+        naive_start();
+    else
+        fixed_start();
+    rp1_wake_irq_enable();
+
+    printf("cluster: %s mode, gap1 %u us, gap2 %u us, serving '%s'\n",
+           mode == MODE_NAIVE ? "naive" : "fixed", gap1_us, gap2_us, RT_NAME);
+    fflush(stdout);
+    serve();
+    return 0;
+}

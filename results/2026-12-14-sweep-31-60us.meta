@@ -5,4 +5,4 @@ os: QNX 8.0, BSP 738
 sweep: wake delay 31–60 µs in 1 µs steps, 10 shots per delay, naive then fixed
 gaps: gap1 = gap2 = 10 µs
 injector: racetrack-injector 0.1 (Pico), 8 ns delay steps
-binaries: cluster and racetrack from the boot image (main at 61b336b), trace events off
+binaries: cluster and racetrack built from fix/review at 13b87bd, trace events off

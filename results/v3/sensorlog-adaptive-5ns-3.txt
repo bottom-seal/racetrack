@@ -1,0 +1,21 @@
+racetrack -A, mode naive, injector pio
+adaptive search 0..50000 ns: coarse step 2000 ns x3, bisect to 5 ns x5, band 9 points x20
+zones (edges at the 50 % points):
+  OK              0 ..      2330 ns
+  CORRUPT      2330 ..     12311 ns
+  LOST        12311 ..     17362 ns
+  OK          17362 ..     50000 ns
+transitions:
+  OK -> CORRUPT: 50 % at 2330 +- 1 ns, 10-90 % width 32 ns (2318 .. 2350), bisect bracket 2330 .. 2335, grid 5 ns, band wider than the grid (width is a lower bound)
+  CORRUPT -> LOST: 50 % at 12311 +- 1 ns, 10-90 % width 28 ns (12297 .. 12325), bisect bracket 12305 .. 12310, grid 5 ns, band wider than the grid (width is a lower bound)
+  LOST -> OK: 50 % at 17362 +- 0 ns, 10-90 % width 21 ns (17352 .. 17373), bisect bracket 17365 .. 17370, grid 5 ns
+shots: 918 (coarse 78, bisect 135, band 705) in 0.0 s
+uniform sweep at 5 ns x5: 50005 shots, 54.5x the adaptive search
+time: 29.8 ms wall
+  arm              0.1 ms    0.3 %  n  918  avg      0.1 us  max      0.8 us
+  cycle           22.3 ms   74.8 %  n  918  avg     24.3 us  max     56.4 us
+  completion       0.9 ms    3.1 %  n  918  avg      1.0 us  max      2.2 us
+    cycle OK           9.4 ms  n  362  avg     25.9 us
+    cycle LOST         5.8 ms  n  251  avg     23.2 us
+    cycle CORRUPT       7.1 ms  n  305  avg     23.3 us
+  other            6.5 ms   21.8 %  (search logic, CSV, log lines)

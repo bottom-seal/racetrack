@@ -188,7 +188,7 @@ Progress lines always show OK LOST NOWAKE CRASH as before; later classes only wh
 
 **Generic target mode:** `racetrack -P /path/prog [-N service] [-m mode] <injector and sweep options>
 [-- prog args]` spawns the program with `-m mode` and `-W us` (if given) and the args after `--`, sets
-`RACETRACK_WAKE_PIN` (23 with `-I pio`, 27 with `-i`), connects to `racetrack-<prog>` (or `-N`), and
+`RACETRACK_WAKE_PIN` (23 with `-I pio`, 27 with `-i`), connects to `racetrack-<prog>` (or `-N`; it passes the name to the program as `RACETRACK_SERVICE`), and
 respawns it after a crash. `-S -N service` connects to a target that slm runs instead
 (`image/slm-racetrack.xml`: `sensorlog-naive`, `sensorlog-fixed`). Without `-P`/`-N` racetrack drives
 the cluster exactly as before.

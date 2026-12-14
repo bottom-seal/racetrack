@@ -28,8 +28,11 @@ void rp1_wake_irq_enable(void);
 /* Clear the latched GPIO27 edge and re-arm the MSI-X vector (IACK). */
 void rp1_wake_ack(void);
 
-/* Drive the GPIO17 marker; a single register write. */
+/* Nonzero if GPIO27 has a latched falling edge (IRQ 160 is shared by all of GPIO bank 0).
+ * Stores the raw GPIO27 STATUS register in *status if status is not NULL. */
 int rp1_wake_edge_latched(uint32_t *status);
+
+/* Drive the GPIO17 marker; a single register write. */
 void rp1_marker_set(int high);
 
 uint64_t rp1_cycles_per_sec(void);

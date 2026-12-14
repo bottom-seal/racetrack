@@ -10,12 +10,13 @@ OBJ     = $(OUT)/obj
 COMMON_OBJS = $(OBJ)/common/rp1.o
 HEADERS     = $(wildcard src/*/*.h)
 # Every src/<name>/<name>.c becomes the program build/aarch64le/<name>.
-PROGRAMS    = $(foreach p,cluster racetrack,$(if $(wildcard src/$(p)/$(p).c),$(OUT)/$(p)))
+PROGRAMS    = $(foreach p,cluster racetrack pio_blink,$(if $(wildcard src/$(p)/$(p).c),$(OUT)/$(p)))
 
 all: $(PROGRAMS)
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(COMMON_OBJS)
 $(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(COMMON_OBJS)
+$(OUT)/pio_blink: $(OBJ)/pio_blink/pio_blink.o $(OBJ)/common/rp1_fw.o $(OBJ)/common/rp1_pio.o
 
 $(PROGRAMS):
 	$(CC) $(LDFLAGS) -o $@ $^

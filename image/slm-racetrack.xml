@@ -10,10 +10,21 @@
       A SIGSEGV is an abnormal termination, so slm restarts the component (repair restart).
       -R raises slm's restart limit (default 2/min), which a crashing naive sweep would exceed.
       The cluster sets its own SCHED_FIFO priorities, so there is no SLM:priority here.
+
+      cluster-naive-demo is for the video only: cluster -D 1000 waits 1 s before it publishes its name
+      and lights the GPIO22 LED, so each restart is visible. Pair it with racetrack -S -D 1000, which
+      labels the output; its restart times then include the 1 s and are not real restart times.
     -->
     <SLM:component name="cluster-naive">
         <SLM:command>/usr/bin/cluster</SLM:command>
         <SLM:args>-m naive -a 10 -b 10</SLM:args>
+        <SLM:repair>restart</SLM:repair>
+        <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-cluster</SLM:waitfor>
+    </SLM:component>
+
+    <SLM:component name="cluster-naive-demo">
+        <SLM:command>/usr/bin/cluster</SLM:command>
+        <SLM:args>-m naive -a 10 -b 10 -D 1000</SLM:args>
         <SLM:repair>restart</SLM:repair>
         <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-cluster</SLM:waitfor>
     </SLM:component>

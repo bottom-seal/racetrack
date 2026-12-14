@@ -362,9 +362,16 @@ static enum inj_status inj_result(long long delay_ns)
 
 static int cluster_spawn(struct cluster *c, const struct options *o)
 {
-    char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
-                     "-a", (char *)o->gap1, "-b", (char *)o->gap2,
-                     use_pio ? "-w" : NULL, "23", NULL };
+    char *argv[12] = { (char *)o->cluster_path, "-m", (char *)o->mode, "-a", (char *)o->gap1, "-b", (char *)o->gap2 };
+    int argc = 7;
+    if (o->wake_timeout) {
+        argv[argc++] = "-W";
+        argv[argc++] = (char *)o->wake_timeout;
+    }
+    if (use_pio) {
+        argv[argc++] = "-w";
+        argv[argc++] = "23";
+    }
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
      * and cluster_stop() relies on it.
      * The child gets its own process group (pgroup 0 = its pid): in racetrack's group, a Ctrl-C at the
@@ -729,7 +736,7 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s -m naive|fixed -i <tty>|-I pio -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
-            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
+            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms] [-W wake_timeout_us]\n"
             "       %s -d -i <tty>|-I pio [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
             "       %s -m naive|fixed -i <tty>|-I pio -A -s <start_ns> -e <stop_ns> [-t coarse_step_ns] [-r k]\n"
             "          [-R resolution_ns] [-J summary.txt] [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
@@ -739,6 +746,8 @@ static void usage(const char *prog)
             "  -i  external injector on this serial port, wake on GPIO27\n"
             "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only;\n"
             "      -K: shots at 0..30 us with racetrack driving the marker, for a logic analyzer\n"
+            "  -W  the spawned cluster's wake timeout (cluster -W; default 20000 us): a LOST cycle ends\n"
+            "      after this long instead of 20 ms; does not change the race (the wake comes within ~35 us)\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
@@ -752,7 +761,7 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTAm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
         case 'A': o->adaptive = 1; break;
@@ -760,6 +769,7 @@ static void parse_args(int argc, char **argv, struct options *o)
         case 'J': o->summary_path = optarg; break;
         case 'T': o->selftest = 1; break;
         case 'K': o->calibrate = atoi(optarg); break;
+        case 'W': o->wake_timeout = optarg; break;
         case 'I':
             if (strcmp(optarg, "pio") != 0)
                 usage(argv[0]);

@@ -357,30 +357,61 @@ static void add_counts(struct counts *total, const struct counts *n)
         total->inj[i] += n->inj[i];
 }
 
-static void sweep(struct cluster *c, const struct options *o, FILE *csv, struct counts *total)
+/* Called after every recorded shot; a nonzero return ends the sweep. */
+typedef int (*shot_fn)(void *arg, long long delay_ns, const struct shot *s);
+
+/* Returns 1 if the sweep ended early, 0 if it ran to the end. */
+static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
 {
-    int shot_no = 0;
-    for (long long d = o->start_ns; d <= o->stop_ns && !stop_requested; d += o->step_ns) {
+    int stop = 0;
+    for (long long d = o->start_ns; d <= o->stop_ns && !stop && !stop_requested; d += o->step_ns) {
         struct counts n = { 0 };
-        for (int r = 0; r < o->repeats && !stop_requested; r++) {
+        for (int r = 0; r < o->repeats && !stop && !stop_requested; r++) {
             struct shot s;
             if (run_shot(c, d, &s) == -1)
                 break;
-            write_csv_row(csv, ++shot_no, d, o->mode, &s);
             n.result[s.result]++;
             n.inj[s.inj]++;
-            if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(c, o) == -1) {
-                stop_requested = 1;
-                break;
-            }
+            if (on_shot(arg, d, &s))
+                stop = 1;
+            else if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(c, o) == -1)
+                stop = 1;
         }
-        fflush(csv);
         char label[64];
         snprintf(label, sizeof label, "delay %lld ns:", d);
         print_counts(label, &n);
         fflush(stdout);
         add_counts(total, &n);
     }
+    return stop || stop_requested;
+}
+
+/* Starts a cluster in o->mode, sweeps, stops the cluster.
+ * Returns -1 if the cluster did not start, else what sweep() returns. */
+static int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
+{
+    struct cluster c = { .pid = -1, .coid = -1 };
+    if (cluster_start(&c, o) == -1) {
+        cluster_stop(&c);
+        return -1;
+    }
+    int rc = sweep(&c, o, on_shot, arg, total);
+    cluster_stop(&c);
+    return rc;
+}
+
+struct csv_out {
+    FILE *f;
+    const char *mode;
+    int shot_no;
+};
+
+static int csv_shot(void *arg, long long delay_ns, const struct shot *s)
+{
+    struct csv_out *out = arg;
+    write_csv_row(out->f, ++out->shot_no, delay_ns, out->mode, s);
+    fflush(out->f);
+    return 0;
 }
 
 /* ---- setup ---- */
@@ -460,19 +491,14 @@ int main(int argc, char **argv)
     if (csv == NULL)
         return 1;
 
-    struct cluster c = { .pid = -1, .coid = -1 };
-    if (cluster_start(&c, &o) == -1) {
-        cluster_stop(&c);
-        return 1;
-    }
-
+    struct csv_out out = { .f = csv, .mode = o.mode };
     struct counts total = { 0 };
-    sweep(&c, &o, csv, &total);
+    int rc = run_sweep(&o, csv_shot, &out, &total);
+    if (rc == -1)
+        return 1;
 
-    cluster_stop(&c);
-    fflush(csv);
     if (csv != stdout)
         fclose(csv);
-    print_counts(stop_requested ? "stopped, total:" : "done, total:", &total);
+    print_counts(rc ? "stopped, total:" : "done, total:", &total);
     return 0;
 }

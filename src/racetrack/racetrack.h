@@ -27,6 +27,7 @@ struct options {
     int repeats;
     int daemon;
     int external;  /* -S: slm runs the cluster; only connect and reconnect */
+    unsigned demo_ms;  /* -D: slowed restart for the demo video, 0 = off */
 };
 
 struct shot {

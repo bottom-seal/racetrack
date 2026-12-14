@@ -381,6 +381,7 @@ static const char *spawn_target_args(const struct options *o, char **argv)
         argv[argc++] = o->target_args[i];
     argv[argc] = NULL;
     setenv(RT_WAKE_PIN_ENV, use_pio ? "23" : "27", 1);
+    setenv(RT_SERVICE_ENV, o->service, 1);
     return o->target_path;
 }
 

@@ -21,6 +21,9 @@
 /* Set by racetrack for a target it spawns (-P): the wake pin, "23" (PIO injector) or "27"
  * (external injector). rt_open() reads it when the program does not choose a pin itself. */
 #define RT_WAKE_PIN_ENV   "RACETRACK_WAKE_PIN"
+/* Set by racetrack -P to the service name it will connect to; rt_service_attach() uses it
+ * instead of the program's own default, so a renamed or copied binary still matches. */
+#define RT_SERVICE_ENV    "RACETRACK_SERVICE"
 
 /* Message types start above _IO_MAX (0x1FF, sys/iomsg.h): a name_attach() channel also receives
  * _IO_* messages such as _IO_CONNECT from name_open(). */

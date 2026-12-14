@@ -142,6 +142,9 @@ int rt_service_attach(int chid, const char *name)
         fprintf(stderr, "racetrack-marker: dispatch_create_channel: %s\n", strerror(errno));
         return -1;
     }
+    const char *env = getenv(RT_SERVICE_ENV);
+    if (env != NULL && env[0] != '\0')
+        name = env;
     if (name_attach(dpp, name, 0) == NULL) {
         fprintf(stderr, "racetrack-marker: name_attach %s: %s\n", name, strerror(errno));
         return -1;

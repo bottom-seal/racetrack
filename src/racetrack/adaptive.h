@@ -26,6 +26,11 @@ struct ad_params {
     int k;                      /* shots per bisection probe */
     int band_points;            /* grid points across a transition band */
     int band_shots;             /* shots per grid point where the outcome changes (k elsewhere) */
+    /* ad_search_quick() only: */
+    int shots_per_edge;         /* placement shots per edge after the coarse pass */
+    long long se_target_ns;     /* stop an edge once sd(mu) is this small (0 = use all its shots) */
+    double cost_ms[AD_CLASSES]; /* what a shot of each class costs (e.g. CRASH ~10 ms); 0 = 1 ms */
+    int quick;                  /* the summary describes ad_search_quick() */
     const char *const *names;   /* class names for the log and the summary */
     FILE *log;                  /* one line per probe point, may be NULL */
 };
@@ -43,6 +48,12 @@ struct ad_edge {
     long long grid_step_ns;     /* spacing of the last band grid */
     int sharp;                  /* < 2 mixed grid points: the width is only an upper bound */
     int clipped;                /* the 90 % or 10 % level was not reached inside the grid */
+    /* ad_search_quick() only: */
+    long long onset_ns, onset_se_ns;   /* where the right class first reaches 20 % */
+    double plateau_p;           /* posterior mass of a plateau: a flat stretch >= 1 us between two steps */
+    int plateau;                /* plateau_p >= 0.2: p50 +- 2 se spans onset .. end of the plateau */
+    int plateau_pct;            /* right-class share on the plateau */
+    long long plateau_from_ns, plateau_to_ns;
 };
 
 struct ad_zone {
@@ -62,6 +73,11 @@ struct ad_result {
 
 /* Runs the search. Returns 0 when done, 1 when stopped early. */
 int ad_search(const struct ad_params *p, ad_shot_fn shot, void *arg, struct ad_result *r);
+
+/* The quick search (quick.c): one shot per coarse point, then shots_per_edge shots per edge placed
+ * where they tell the most about the edge per ms of cost_ms. Same result layout; the band shots are
+ * the placement shots. Returns 0 when done, 1 when stopped early. */
+int ad_search_quick(const struct ad_params *p, ad_shot_fn shot, void *arg, struct ad_result *r);
 
 /* Shots a uniform sweep with the same resolution and k shots per point would take. */
 long ad_uniform_shots(const struct ad_params *p);

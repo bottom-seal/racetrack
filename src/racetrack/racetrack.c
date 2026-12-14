@@ -640,6 +640,9 @@ struct hunt {
     struct counts *total;
     struct restarts *restarts;
     int dead;  /* the cluster did not come back after a crash */
+    struct ad_params *p;  /* -Q: its cost_ms[] follows the measured time per class */
+    double ms_sum[SHOT_RESULTS];
+    int ms_n[SHOT_RESULTS];
 };
 
 /* One shot for ad_search(): run, record, restart the cluster after a crash. Returns the result. */
@@ -647,6 +650,7 @@ static int hunt_shot(void *arg, long long delay_ns)
 {
     struct hunt *h = arg;
     struct shot s;
+    uint64_t t0 = ClockCycles();
     if (h->dead || stop_requested || run_shot(h->c, delay_ns, &s) == -1)
         return -1;
     h->total->result[s.result]++;
@@ -655,6 +659,10 @@ static int hunt_shot(void *arg, long long delay_ns)
         return -1;
     if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(h->c, h->o, h->restarts) == -1)
         h->dead = 1;  /* this shot counts, the next one stops the search */
+    h->ms_sum[s.result] += cycles_to_us(ClockCycles() - t0) / 1000;  /* the shot, its CSV row, a restart */
+    h->ms_n[s.result]++;
+    if (h->p)
+        h->p->cost_ms[s.result] = h->ms_sum[s.result] / h->ms_n[s.result];
     return (int)s.result;
 }
 
@@ -672,17 +680,28 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
     p.quantum_ns = use_pio ? INJ_PIO_NS_PER_CYCLE : INJ_STEP_NS;
     p.names = result_names;
     p.log = progress;
+    struct hunt h = { c, o, on_shot, arg, total, restarts, 0, NULL, { 0 }, { 0 } };
+    if (o->quick) {
+        /* Until a class has been seen: the expected costs (ms). LOST and NOWAKE last the cluster's
+         * wake timeout, a crash ~10 ms (detection, respawn, reconnect). Then the measured means. */
+        double timeout_ms = o->wake_timeout ? strtod(o->wake_timeout, NULL) / 1000 : 20.0;
+        p.quick = 1;
+        p.shots_per_edge = o->repeats;
+        p.cost_ms[SHOT_OK] = 0.2;
+        p.cost_ms[SHOT_LOST] = p.cost_ms[SHOT_NOWAKE] = timeout_ms + 0.2;
+        p.cost_ms[SHOT_CRASH] = 10.0;
+        h.p = &p;
+    }
 
-    struct hunt h = { c, o, on_shot, arg, total, restarts, 0 };
     static struct ad_result r;
-    int rc = ad_search(&p, hunt_shot, &h, &r);
+    int rc = o->quick ? ad_search_quick(&p, hunt_shot, &h, &r) : ad_search(&p, hunt_shot, &h, &r);
     ad_print_summary(stderr, &p, &r);
     if (o->summary_path) {
         FILE *f = fopen(o->summary_path, "w");
         if (f == NULL) {
             fprintf(stderr, "racetrack: open %s: %s\n", o->summary_path, strerror(errno));
         } else {
-            fprintf(f, "racetrack -A, mode %s, injector %s\n", o->mode, use_pio ? "pio" : o->tty);
+            fprintf(f, "racetrack -A%s, mode %s, injector %s\n", o->quick ? " -Q" : "", o->mode, use_pio ? "pio" : o->tty);
             ad_print_summary(f, &p, &r);
             fclose(f);
         }
@@ -743,6 +762,10 @@ static void usage(const char *prog)
             "       %s -I pio -T | -K shots\n"
             "  -A  adaptive: coarse pass every -t ns (2000) x3, bisect each change to -R ns (50) with -r (5)\n"
             "      shots per probe, then sample each transition band; summary on stderr and to -J\n"
+            "  -Q  with -A: quick search, one shot every -t ns (3000), then -r (18) shots per edge, each\n"
+            "      placed where it tells the most about the edge per ms it costs (crashes cost ~10 ms);\n"
+            "      every other shot checks for a plateau; reports the onset (20 %%) and the 50 %% point\n"
+            "      (on a plateau: the range it can be in)\n"
             "  -i  external injector on this serial port, wake on GPIO27\n"
             "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only;\n"
             "      -K: shots at 0..30 us with racetrack driving the marker, for a logic analyzer;\n"
@@ -763,10 +786,11 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTAXm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAQXm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
         case 'A': o->adaptive = 1; break;
+        case 'Q': o->quick = 1; break;
         case 'R': o->resolution_ns = strtoll(optarg, NULL, 0); break;
         case 'J': o->summary_path = optarg; break;
         case 'T': o->selftest = 1; break;
@@ -802,11 +826,13 @@ static void parse_args(int argc, char **argv, struct options *o)
     int mode_ok = o->mode && (strcmp(o->mode, "naive") == 0 || strcmp(o->mode, "fixed") == 0);
     if (!mode_ok || (o->adaptive && o->daemon))
         usage(argv[0]);
-    if (o->adaptive) {  /* defaults for the coarse step, shots per probe, resolution */
+    if (o->quick && !o->adaptive)
+        usage(argv[0]);
+    if (o->adaptive) {  /* defaults for the coarse step, shots per probe (-Q: per edge), resolution */
         if (o->step_ns == 0)
-            o->step_ns = 2000;
+            o->step_ns = o->quick ? 3000 : 2000;
         if (o->repeats == 0)
-            o->repeats = 5;
+            o->repeats = o->quick ? 18 : 5;
         if (o->resolution_ns == 0)
             o->resolution_ns = 50;
         if (o->resolution_ns < 0)

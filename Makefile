@@ -15,7 +15,7 @@ PROGRAMS    = $(foreach p,cluster racetrack pio_blink,$(if $(wildcard src/$(p)/$
 all: $(PROGRAMS)
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(COMMON_OBJS)
-$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(COMMON_OBJS) \
+$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(COMMON_OBJS) \
                   $(OBJ)/common/inj_pio.o $(OBJ)/common/rp1_pio.o $(OBJ)/common/rp1_fw.o
 $(OUT)/racetrack: LDLIBS = -lm
 $(OUT)/pio_blink: $(OBJ)/pio_blink/pio_blink.o $(OBJ)/common/rp1_fw.o $(OBJ)/common/rp1_pio.o
@@ -32,9 +32,9 @@ HOSTCC = gcc
 test-host: build/host/adaptive_test
 	build/host/adaptive_test
 
-build/host/adaptive_test: test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/adaptive.h
+build/host/adaptive_test: test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c src/racetrack/adaptive.h
 	@mkdir -p $(dir $@)
-	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -o $@ test/adaptive_test.c src/racetrack/adaptive.c -lm
+	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -o $@ test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c -lm
 
 clean:
 	rm -rf build

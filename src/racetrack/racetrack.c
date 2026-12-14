@@ -308,7 +308,8 @@ static int cluster_connect(struct cluster *c, int timeout_ms)
         if (c->coid != -1) {
             pid_t server = server_pid(c->coid);
             if (server == -1 || server != c->server) {
-                c->server = server;
+                if (server != -1)  /* keep the last known pid for the stale-name check */
+                    c->server = server;
                 return 0;
             }
             name_close(c->coid);

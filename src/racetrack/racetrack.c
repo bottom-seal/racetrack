@@ -4,10 +4,12 @@
  * delay_ns, and the cluster reports whether it woke up, lost the wake, or crashed.
  *
  *   racetrack -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>
- *             [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]
- *   racetrack -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]
+ *             [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
+ *   racetrack -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
  *
  * With -d it serves /dev/racetrack instead (device.c): write commands, read the status.
+ * By default racetrack spawns the cluster and respawns it after a crash. With -S slm owns it
+ * (image/slm-racetrack.xml): racetrack only reconnects and reports how long the restart took.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -34,7 +36,9 @@
 #include "rt_proto.h"
 
 #define MY_PRIO            15
-#define CONNECT_TRIES      100       /* x 20 ms = 2 s */
+#define CONNECT_MS         2000      /* for a cluster we spawned */
+#define CONNECT_SLM_MS     3000      /* for slm to restart its cluster (-S) */
+#define CONNECT_POLL_US    20000     /* retry backoff: 1 ms, doubling up to this */
 #define SHOT_REPLY_MS      500
 #define SETUP_REPLY_MS     300
 #define ARM_DELAY_US       2000      /* let the injector parse SHOT before the marker rises */
@@ -45,8 +49,10 @@ const char *const result_names[SHOT_RESULTS] = { "OK", "LOST", "NOWAKE", "CRASH"
 static const char *const inj_names[INJ_STATUSES] = { "OK", "MISS", "TIMEOUT" };
 
 struct cluster {
-    pid_t pid;
+    pid_t pid;         /* our child, -1 if none (always -1 with -S) */
+    pid_t server;      /* process behind coid, kept after a crash to recognize a stale name */
     int coid;
+    uint64_t lost_us;  /* when the last MsgSend failed */
 };
 
 volatile sig_atomic_t stop_requested;
@@ -57,11 +63,16 @@ static void on_signal(int sig)
     stop_requested = 1;
 }
 
-static uint64_t now_ms(void)
+static uint64_t now_us(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static uint64_t now_ms(void)
+{
+    return now_us() / 1000u;
 }
 
 /* ---- injector: line protocol over a serial port ---- */
@@ -217,7 +228,7 @@ static enum inj_status inj_wait_shot(void)
 
 /* ---- cluster process ---- */
 
-static int cluster_start(struct cluster *c, const struct options *o)
+static int cluster_spawn(struct cluster *c, const struct options *o)
 {
     char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
                      "-a", (char *)o->gap1, "-b", (char *)o->gap2, NULL };
@@ -235,19 +246,55 @@ static int cluster_start(struct cluster *c, const struct options *o)
         fprintf(stderr, "racetrack: spawn %s: %s\n", o->cluster_path, strerror(rc));
         return -1;
     }
-    for (int i = 0; i < CONNECT_TRIES && !stop_requested; i++) {
+    return 0;
+}
+
+/* ConnectServerInfo() returns the next higher coid if coid is gone, so check that it is ours. */
+static pid_t server_pid(int coid)
+{
+    struct _server_info info;
+    return ConnectServerInfo(0, coid, &info) == coid ? info.pid : -1;
+}
+
+/* name_open() with retry and backoff. A name still served by the process that just failed
+ * (c->server) is skipped: it can outlive the failed MsgSend() until its owner is fully gone. */
+static int cluster_connect(struct cluster *c, int timeout_ms)
+{
+    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+    useconds_t pause = 1000;
+    while (!stop_requested) {
         c->coid = name_open(RT_NAME, 0);
-        if (c->coid != -1)
-            return 0;
-        if (waitpid(c->pid, NULL, WNOHANG) == c->pid) {
+        if (c->coid != -1) {
+            pid_t server = server_pid(c->coid);
+            if (server == -1 || server != c->server) {
+                c->server = server;
+                return 0;
+            }
+            name_close(c->coid);
+            c->coid = -1;
+        }
+        if (c->pid > 0 && waitpid(c->pid, NULL, WNOHANG) == c->pid) {
             c->pid = -1;
             fprintf(stderr, "racetrack: cluster exited during startup\n");
             return -1;
         }
-        usleep(20000);
+        if (now_ms() >= deadline)
+            break;
+        usleep(pause);
+        pause = pause * 2 < CONNECT_POLL_US ? pause * 2 : CONNECT_POLL_US;
     }
     fprintf(stderr, "racetrack: cannot connect to '%s'\n", RT_NAME);
     return -1;
+}
+
+/* Without -S: spawn a cluster and connect. With -S: wait for the one slm runs (or restarts). */
+static int cluster_start(struct cluster *c, const struct options *o)
+{
+    if (o->external)
+        return cluster_connect(c, CONNECT_SLM_MS);
+    if (cluster_spawn(c, o) == -1)
+        return -1;
+    return cluster_connect(c, CONNECT_MS);
 }
 
 static void cluster_reap(struct cluster *c)
@@ -273,13 +320,32 @@ static void cluster_stop(struct cluster *c)
     cluster_reap(c);
 }
 
-/* After a failed MsgSend: the cluster is dead (or hung), so make sure, collect it, start a new one. */
-static int cluster_restart(struct cluster *c, const struct options *o)
+static void add_restart(struct restarts *r, long long us)
 {
+    if (r == NULL)
+        return;
+    if (r->n == 0 || us < r->min_us)
+        r->min_us = us;
+    if (us > r->max_us)
+        r->max_us = us;
+    r->sum_us += us;
+    r->n++;
+}
+
+/* After a failed MsgSend: the cluster is dead (or hung), so make sure, collect it, start a new one
+ * (with -S: wait for slm to start it). Records the time since the failure. */
+static int cluster_restart(struct cluster *c, const struct options *o, struct restarts *r)
+{
+    pid_t old = c->server;
     if (c->pid > 0)
         kill(c->pid, SIGKILL);
     cluster_reap(c);
-    return cluster_start(c, o);
+    if (cluster_start(c, o) == -1)
+        return -1;
+    long long us = (long long)(now_us() - c->lost_us);
+    printf("cluster %d replaced by %d after %lld us\n", old, c->server, us);
+    add_restart(r, us);
+    return 0;
 }
 
 /* ---- one shot ---- */
@@ -306,6 +372,8 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
 
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
     int send_errno = errno;
+    if (rc == -1)
+        c->lost_us = now_us();
     s->inj = inj_wait_shot();
     if (rc == -1) {
         if (send_errno == EINTR && stop_requested)
@@ -345,7 +413,8 @@ static void add_counts(struct counts *total, const struct counts *n)
 }
 
 /* Returns 1 if the sweep ended early, 0 if it ran to the end. */
-static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
+static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, void *arg, struct counts *total,
+                 struct restarts *restarts)
 {
     int stop = 0;
     for (long long d = o->start_ns; d <= o->stop_ns && !stop && !stop_requested; d += o->step_ns) {
@@ -358,7 +427,7 @@ static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, vo
             n.inj[s.inj]++;
             if (on_shot(arg, d, &s))
                 stop = 1;
-            else if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(c, o) == -1)
+            else if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(c, o, restarts) == -1)
                 stop = 1;
         }
         char label[64];
@@ -370,14 +439,15 @@ static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, vo
     return stop || stop_requested;
 }
 
-int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
+int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total,
+              struct restarts *restarts)
 {
-    struct cluster c = { .pid = -1, .coid = -1 };
+    struct cluster c = { .pid = -1, .server = -1, .coid = -1 };
     if (cluster_start(&c, o) == -1) {
         cluster_stop(&c);
         return -1;
     }
-    int rc = sweep(&c, o, on_shot, arg, total);
+    int rc = sweep(&c, o, on_shot, arg, total, restarts);
     cluster_stop(&c);
     return rc;
 }
@@ -402,8 +472,10 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
-            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n"
-            "       %s -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n", prog, prog);
+            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
+            "       %s -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
+            "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
+            "      and -m only labels the CSV (slm's config picks the mode)\n", prog, prog);
     exit(2);
 }
 
@@ -412,9 +484,10 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dm:i:s:e:t:r:o:a:b:c:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSm:i:s:e:t:r:o:a:b:c:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
+        case 'S': o->external = 1; break;
         case 'm': o->mode = optarg; break;
         case 'i': o->tty = optarg; break;
         case 's': o->start_ns = strtoll(optarg, NULL, 0); break;
@@ -483,12 +556,16 @@ int main(int argc, char **argv)
 
     struct csv_out out = { .f = csv, .mode = o.mode };
     struct counts total = { 0 };
-    int rc = run_sweep(&o, csv_shot, &out, &total);
+    struct restarts restarts = { 0 };
+    int rc = run_sweep(&o, csv_shot, &out, &total, &restarts);
     if (rc == -1)
         return 1;
 
     if (csv != stdout)
         fclose(csv);
     print_counts(rc ? "stopped, total:" : "done, total:", &total);
+    if (restarts.n > 0)
+        printf("restart (%s) %d: min %lld avg %lld max %lld us\n", o.external ? "slm" : "racetrack",
+               restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us);
     return 0;
 }

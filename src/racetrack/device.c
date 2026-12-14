@@ -83,7 +83,7 @@ static void *sweep_worker(void *arg)
 {
     (void)arg;
     struct counts total = { 0 };
-    if (run_sweep(&sweep_opts, record_shot, NULL, &total) == -1)
+    if (run_sweep(&sweep_opts, record_shot, NULL, &total, NULL) == -1)
         fprintf(stderr, "racetrack: sweep not run, the cluster did not start\n");
     pthread_mutex_lock(&st.lock);
     st.running = 0;

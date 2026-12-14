@@ -1,0 +1,27 @@
+<SLM:system>
+    <!--
+      slm-racetrack.xml: System Launch and Monitor (slm) owns the cluster; racetrack -S only connects.
+      Syntax: QNX 8.0 Utilities Reference, "slm" (SLM configuration file).
+
+      Start exactly one of the two components with -s (both name_attach "racetrack-cluster"):
+        slm -V -R 600/min -s cluster-naive /etc/slm-racetrack.xml &
+        slmctl "stop cluster-naive" "start cluster-fixed"      (switch mode)
+
+      A SIGSEGV is an abnormal termination, so slm restarts the component (repair restart).
+      -R raises slm's restart limit (default 2/min), which a crashing naive sweep would exceed.
+      The cluster sets its own SCHED_FIFO priorities, so there is no SLM:priority here.
+    -->
+    <SLM:component name="cluster-naive">
+        <SLM:command>/usr/bin/cluster</SLM:command>
+        <SLM:args>-m naive -a 10 -b 10</SLM:args>
+        <SLM:repair>restart</SLM:repair>
+        <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-cluster</SLM:waitfor>
+    </SLM:component>
+
+    <SLM:component name="cluster-fixed">
+        <SLM:command>/usr/bin/cluster</SLM:command>
+        <SLM:args>-m fixed -a 10 -b 10</SLM:args>
+        <SLM:repair>restart</SLM:repair>
+        <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-cluster</SLM:waitfor>
+    </SLM:component>
+</SLM:system>

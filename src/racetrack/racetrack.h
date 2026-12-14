@@ -26,6 +26,7 @@ struct options {
     long long start_ns, stop_ns, step_ns;
     int repeats;
     int daemon;
+    int external;  /* -S: slm runs the cluster; only connect and reconnect */
 };
 
 struct shot {
@@ -40,12 +41,21 @@ struct counts {
     int inj[INJ_STATUSES];
 };
 
+/* Time from a failed MsgSend to the reconnect to a new cluster, over all crashes of a sweep. */
+struct restarts {
+    int n;
+    long long min_us, max_us, sum_us;
+};
+
 /* Called after every recorded shot; a nonzero return ends the sweep. */
 typedef int (*shot_fn)(void *arg, long long delay_ns, const struct shot *s);
 
-/* Starts a cluster in o->mode, sweeps, stops the cluster.
- * Returns -1 if the cluster did not start, 1 if the sweep ended early, 0 if it ran to the end. */
-int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total);
+/* Starts a cluster in o->mode, sweeps, stops the cluster. With o->external it only connects to the
+ * cluster slm runs, reconnects after each crash, and leaves the cluster running at the end.
+ * Returns -1 if the cluster did not start, 1 if the sweep ended early, 0 if it ran to the end.
+ * restarts may be NULL. */
+int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total,
+              struct restarts *restarts);
 
 /* Serves /dev/racetrack until a signal arrives. The injector must already be set up. */
 int device_run(const struct options *o);

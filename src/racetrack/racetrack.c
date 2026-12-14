@@ -333,7 +333,7 @@ static void add_restart(struct restarts *r, long long us)
 }
 
 /* After a failed MsgSend: the cluster is dead (or hung), so make sure, collect it, start a new one
- * (with -S: wait for slm to start it). Records the time since the failure. */
+ * (with -S: wait for slm to start it). Records the time since the crashed shot ended (c->lost_us). */
 static int cluster_restart(struct cluster *c, const struct options *o, struct restarts *r)
 {
     pid_t old = c->server;
@@ -372,10 +372,9 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
 
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
     int send_errno = errno;
-    if (rc == -1)
-        c->lost_us = now_us();
     s->inj = inj_wait_shot();
     if (rc == -1) {
+        c->lost_us = now_us();  /* restart time starts here, not counting the injector's reply */
         if (send_errno == EINTR && stop_requested)
             return -1;
         s->result = SHOT_CRASH;

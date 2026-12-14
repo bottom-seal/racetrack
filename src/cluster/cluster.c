@@ -420,13 +420,12 @@ int main(int argc, char **argv)
     if (rp1_wake_irq_route() == -1)
         return 1;
     create_channel();
-    attach_name();
-
     if (mode == MODE_NAIVE)
         naive_start();
     else
         fixed_start();
     rp1_wake_irq_enable();
+    attach_name();  /* last: a client that can connect gets a cluster that is ready */
 
     printf("cluster: %s mode, gap1 %u us, gap2 %u us, serving '%s'\n",
            mode == MODE_NAIVE ? "naive" : "fixed", gap1_us, gap2_us, RT_NAME);

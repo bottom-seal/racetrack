@@ -115,8 +115,8 @@ static void *naive_wake_thread(void *arg)
     for (;;) {
         if (InterruptWait(0, NULL) == -1)
             continue;
-        if (!rp1_wake_edge_latched(NULL)) {  /* another GPIO bank 0 source */
-            rp1_wake_ack();
+        if (!rp1_wake_edge_latched(NULL)) {  /* another GPIO bank 0 source: keep a GPIO27 edge */
+            rp1_irq_iack();
             InterruptUnmask(RP1_WAKE_IRQ, id);
             continue;
         }
@@ -237,7 +237,8 @@ static int fixed_wait_wake(void)
             continue;
         }
         if (msg.pulse.code == RT_PULSE_WAKE && !rp1_wake_edge_latched(NULL)) {
-            fixed_ack_wake();  /* another GPIO bank 0 source */
+            rp1_irq_iack();  /* another GPIO bank 0 source: keep a GPIO27 edge */
+            InterruptUnmask(RP1_WAKE_IRQ, fixed_irq_id);
             continue;
         }
         if (msg.pulse.code == RT_PULSE_WAKE) {

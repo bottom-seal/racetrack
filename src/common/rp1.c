@@ -132,6 +132,11 @@ void rp1_wake_irq_enable(void)
 void rp1_wake_ack(void)
 {
     out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
+    rp1_irq_iack();
+}
+
+void rp1_irq_iack(void)
+{
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
 }
 

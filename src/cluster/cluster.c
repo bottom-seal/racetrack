@@ -9,6 +9,9 @@
  * fixed: the kernel turns the wake interrupt into a pulse on the cluster's own channel; it stays
  *        queued until the main thread receives it, and only the main thread touches the display.
  *
+ * With RT_TRACE=1 in the environment it emits user trace events (src/common/rt_trace.h) for
+ * tracelogger; tools/trace-one-shot.sh records one run.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
@@ -29,6 +32,7 @@
 
 #include "rp1.h"
 #include "rt_proto.h"
+#include "rt_trace.h"
 
 #define FB_SIZE         (64 * 1024)
 #define WAKE_TIMEOUT_NS (20 * 1000000ULL)
@@ -49,6 +53,9 @@ static uint8_t *framebuffer;
 static atomic_int state = ACTIVE;
 static atomic_int wake_pending;
 static _Atomic uint64_t t_wake;
+static atomic_uint cycle_no;  /* d0 of the trace events */
+
+int rt_trace_on;
 
 static sem_t wake_sem;    /* naive: wake thread -> main thread */
 static sem_t wake_ready;  /* naive: wake thread has attached the interrupt */
@@ -116,10 +123,14 @@ static void *naive_wake_thread(void *arg)
         rp1_wake_ack();
         atomic_store(&t_wake, ClockCycles());
         atomic_store(&wake_pending, 1);
-        if (atomic_load(&state) == SLEEPING)
+        int sleeping = atomic_load(&state) == SLEEPING;
+        rt_trace(RT_TR_WAKE_SEEN, atomic_load(&cycle_no), (unsigned)sleeping);
+        if (sleeping) {
             sem_post(&wake_sem);  // RACE: only a sleeper is signalled, a wake before SLEEPING is lost
-        else
+        } else {
             display_wake_splash();  // RACE: the buffer is unmapped between release and SLEEPING -> SIGSEGV
+            rt_trace(RT_TR_SPLASH, atomic_load(&cycle_no), 0);
+        }
         InterruptUnmask(RP1_WAKE_IRQ, id);
     }
     return NULL;
@@ -232,6 +243,7 @@ static int fixed_wait_wake(void)
         if (msg.pulse.code == RT_PULSE_WAKE) {
             atomic_store(&t_wake, ClockCycles());  /* receipt time, not interrupt time */
             atomic_store(&wake_pending, 1);
+            rt_trace(RT_TR_WAKE_SEEN, atomic_load(&cycle_no), 1);  /* only reached while SLEEPING */
             fixed_ack_wake();
             return 1;
         }
@@ -251,6 +263,7 @@ static void wake_up(void)
 static rt_cycle_reply_t run_cycle(void)
 {
     rt_cycle_reply_t reply = { .result = RT_OK, .cycles_per_sec = rp1_cycles_per_sec() };
+    unsigned cycle = atomic_fetch_add(&cycle_no, 1) + 1;
     atomic_store(&wake_pending, 0);
     atomic_store(&t_wake, 0);
     if (mode == MODE_NAIVE)
@@ -261,15 +274,19 @@ static rt_cycle_reply_t run_cycle(void)
 
     rp1_marker_set(1);
     reply.t_marker = ClockCycles();
+    rt_trace(RT_TR_MARKER_HIGH, cycle, 0);
     if (atomic_load(&wake_pending)) {
         rp1_marker_set(0);
         reply.t_wake = atomic_load(&t_wake);
+        rt_trace(RT_TR_RESULT, cycle, (unsigned)reply.result);
         return reply;
     }
     rp1_spin_us(gap1_us);  /* phase A: stop renderer */
     display_release();
+    rt_trace(RT_TR_RELEASED, cycle, 0);
     rp1_spin_us(gap2_us);  /* phase B: panel power-down */
     atomic_store(&state, SLEEPING);
+    rt_trace(RT_TR_SLEEPING, cycle, 0);
     rp1_marker_set(0);
 
     int woke = (mode == MODE_NAIVE) ? naive_wait_wake() : fixed_wait_wake();
@@ -277,6 +294,7 @@ static rt_cycle_reply_t run_cycle(void)
         reply.result = atomic_load(&wake_pending) ? RT_LOST : RT_NOWAKE;
     wake_up();
     reply.t_wake = atomic_load(&t_wake);
+    rt_trace(RT_TR_RESULT, cycle, (unsigned)reply.result);
     return reply;
 }
 
@@ -334,6 +352,23 @@ static void parse_args(int argc, char **argv)
         usage(argv[0]);
 }
 
+/* RT_TRACE=1 in the environment turns the trace events on (racetrack passes its environment on). The
+ * startup line reports what one event costs here, so the perturbation of the race window is known. */
+static void trace_setup(void)
+{
+    const char *env = getenv("RT_TRACE");
+    rt_trace_on = env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+    if (!rt_trace_on)
+        return;
+    enum { CALIBRATE_EVENTS = 16 };
+    uint64_t t0 = ClockCycles();
+    for (unsigned i = 0; i < CALIBRATE_EVENTS; i++)
+        rt_trace(RT_TR_CALIBRATE, i, 0);
+    uint64_t cycles = ClockCycles() - t0;
+    printf("cluster: trace events on, %llu ns per event\n",
+           (unsigned long long)(cycles * 1000000000ULL / rp1_cycles_per_sec() / CALIBRATE_EVENTS));
+}
+
 static void set_main_priority(void)
 {
     struct sched_param param = { .sched_priority = MAIN_PRIO };
@@ -350,6 +385,7 @@ int main(int argc, char **argv)
         die("ThreadCtl");
     if (rp1_open() == -1)
         return 1;
+    trace_setup();
     rp1_setup_pins();
 
     display_map();

@@ -7,7 +7,7 @@
  *
  * Build (Pico SDK 2.x and arm-none-eabi-gcc):
  *   export PICO_SDK_PATH=/path/to/pico-sdk
- *   cmake -B build -DPICO_BOARD=debug_probe
+ *   cmake -B build -DPICO_BOARD=pico
  *   cmake --build build
  * Flash: hold the probe's BOOTSEL button while plugging it in (or open its serial port at
  * 1200 baud once this firmware runs), then copy build/racetrack_injector.uf2 to the RPI-RP2 drive.

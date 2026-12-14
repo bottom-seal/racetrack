@@ -6,8 +6,9 @@ if(NOT DEFINED ENV{PICO_SDK_PATH})
     message(FATAL_ERROR "Set PICO_SDK_PATH to a Pico SDK 2.x checkout")
 endif()
 
-# The Debug Probe board header ships with the SDK (src/boards/include/boards/debug_probe.h).
-set(PICO_BOARD debug_probe CACHE STRING "Board type")
+# SDK 2.1.1 has no debug_probe board header. The Debug Probe is an RP2040 with 2 MB QSPI flash like
+# the Pico, and this firmware sets its pins explicitly, so the pico board definition fits.
+set(PICO_BOARD pico CACHE STRING "Board type")
 
 # The SDK's own import helper, used in place instead of a copy in this directory.
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)

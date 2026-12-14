@@ -887,6 +887,9 @@ fi
 echo "Starting WiFi (bcm0, socket prefix /wifi) ..."
 io-sock -m fdt -o prefix=/wifi -o config=/etc/io-sock.conf -d qwdi_dhd_sdio-2_11-rpi5
 waitfor /wifi/dev/socket 10
+# The socket appears before the driver has created bcm0. wpa_supplicant and dhcpcd exit without it
+# (slog2info: "open /dev/bcm0_ctrl failed", "bcm0: interface not found").
+waitfor /dev/bcm0_ctrl 10
 mkdir -p /var/run/wpa_supplicant
 SOCK=/wifi wpa_supplicant -B -D qwdi -i bcm0 -c /var/boot/wpa_supplicant.conf
 SOCK=/wifi dhcpcd -bqq bcm0

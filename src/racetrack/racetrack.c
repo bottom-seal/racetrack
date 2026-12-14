@@ -5,6 +5,9 @@
  *
  *   racetrack -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>
  *             [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]
+ *   racetrack -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]
+ *
+ * With -d it serves /dev/racetrack instead (device.c): write commands, read the status.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -27,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "racetrack.h"
 #include "rt_proto.h"
 
 #define MY_PRIO            15
@@ -37,41 +41,15 @@
 
 extern char **environ;
 
-enum shot_result { SHOT_OK, SHOT_LOST, SHOT_NOWAKE, SHOT_CRASH, SHOT_RESULTS };
-enum inj_status { INJ_OK, INJ_MISS, INJ_TIMEOUT, INJ_STATUSES };
-
-static const char *const result_names[SHOT_RESULTS] = { "OK", "LOST", "NOWAKE", "CRASH" };
+const char *const result_names[SHOT_RESULTS] = { "OK", "LOST", "NOWAKE", "CRASH" };
 static const char *const inj_names[INJ_STATUSES] = { "OK", "MISS", "TIMEOUT" };
-
-struct options {
-    const char *mode;
-    const char *tty;
-    const char *csv_path;
-    const char *gap1;
-    const char *gap2;
-    const char *cluster_path;
-    long long start_ns, stop_ns, step_ns;
-    int repeats;
-};
 
 struct cluster {
     pid_t pid;
     int coid;
 };
 
-struct shot {
-    enum shot_result result;
-    enum inj_status inj;
-    int has_pi_delay;
-    long long pi_delay_ns;
-};
-
-struct counts {
-    int result[SHOT_RESULTS];
-    int inj[INJ_STATUSES];
-};
-
-static volatile sig_atomic_t stop_requested;
+volatile sig_atomic_t stop_requested;
 
 static void on_signal(int sig)
 {
@@ -366,9 +344,6 @@ static void add_counts(struct counts *total, const struct counts *n)
         total->inj[i] += n->inj[i];
 }
 
-/* Called after every recorded shot; a nonzero return ends the sweep. */
-typedef int (*shot_fn)(void *arg, long long delay_ns, const struct shot *s);
-
 /* Returns 1 if the sweep ended early, 0 if it ran to the end. */
 static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
 {
@@ -395,9 +370,7 @@ static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, vo
     return stop || stop_requested;
 }
 
-/* Starts a cluster in o->mode, sweeps, stops the cluster.
- * Returns -1 if the cluster did not start, else what sweep() returns. */
-static int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
+int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total)
 {
     struct cluster c = { .pid = -1, .coid = -1 };
     if (cluster_start(&c, o) == -1) {
@@ -429,7 +402,8 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
-            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n", prog);
+            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n"
+            "       %s -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster]\n", prog, prog);
     exit(2);
 }
 
@@ -438,8 +412,9 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "m:i:s:e:t:r:o:a:b:c:")) != -1) {
+    while ((opt = getopt(argc, argv, "dm:i:s:e:t:r:o:a:b:c:")) != -1) {
         switch (opt) {
+        case 'd': o->daemon = 1; break;
         case 'm': o->mode = optarg; break;
         case 'i': o->tty = optarg; break;
         case 's': o->start_ns = strtoll(optarg, NULL, 0); break;
@@ -453,8 +428,12 @@ static void parse_args(int argc, char **argv, struct options *o)
         default: usage(argv[0]);
         }
     }
+    if (o->daemon && o->mode == NULL)
+        o->mode = "naive";
     int mode_ok = o->mode && (strcmp(o->mode, "naive") == 0 || strcmp(o->mode, "fixed") == 0);
-    if (!mode_ok || !o->tty || o->start_ns < 0 || o->stop_ns < o->start_ns || o->step_ns <= 0 || o->repeats <= 0)
+    if (!mode_ok || !o->tty)
+        usage(argv[0]);
+    if (!o->daemon && (o->start_ns < 0 || o->stop_ns < o->start_ns || o->step_ns <= 0 || o->repeats <= 0))
         usage(argv[0]);
 }
 
@@ -496,6 +475,8 @@ int main(int argc, char **argv)
 
     if (inj_open(o.tty) == -1 || inj_setup() == -1)
         return 1;
+    if (o.daemon)
+        return device_run(&o);
     FILE *csv = open_csv(o.csv_path);
     if (csv == NULL)
         return 1;

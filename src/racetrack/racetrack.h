@@ -1,0 +1,53 @@
+/*
+ * racetrack.h: the sweep (racetrack.c), shared by the command line and /dev/racetrack (device.c).
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef RACETRACK_H
+#define RACETRACK_H
+
+#include <signal.h>
+
+enum shot_result { SHOT_OK, SHOT_LOST, SHOT_NOWAKE, SHOT_CRASH, SHOT_RESULTS };
+enum inj_status { INJ_OK, INJ_MISS, INJ_TIMEOUT, INJ_STATUSES };
+
+extern const char *const result_names[SHOT_RESULTS];
+
+/* Set by SIGINT/SIGTERM. */
+extern volatile sig_atomic_t stop_requested;
+
+struct options {
+    const char *mode;
+    const char *tty;
+    const char *csv_path;
+    const char *gap1;
+    const char *gap2;
+    const char *cluster_path;
+    long long start_ns, stop_ns, step_ns;
+    int repeats;
+    int daemon;
+};
+
+struct shot {
+    enum shot_result result;
+    enum inj_status inj;
+    int has_pi_delay;
+    long long pi_delay_ns;
+};
+
+struct counts {
+    int result[SHOT_RESULTS];
+    int inj[INJ_STATUSES];
+};
+
+/* Called after every recorded shot; a nonzero return ends the sweep. */
+typedef int (*shot_fn)(void *arg, long long delay_ns, const struct shot *s);
+
+/* Starts a cluster in o->mode, sweeps, stops the cluster.
+ * Returns -1 if the cluster did not start, 1 if the sweep ended early, 0 if it ran to the end. */
+int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total);
+
+/* Serves /dev/racetrack until a signal arrives. The injector must already be set up. */
+int device_run(const struct options *o);
+
+#endif

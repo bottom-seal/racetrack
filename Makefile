@@ -8,14 +8,14 @@ OUT     = build/aarch64le
 OBJ     = $(OUT)/obj
 
 COMMON_OBJS = $(OBJ)/common/rp1.o
-HEADERS     = $(wildcard src/common/*.h)
+HEADERS     = $(wildcard src/*/*.h)
 # Every src/<name>/<name>.c becomes the program build/aarch64le/<name>.
 PROGRAMS    = $(foreach p,cluster racetrack,$(if $(wildcard src/$(p)/$(p).c),$(OUT)/$(p)))
 
 all: $(PROGRAMS)
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(COMMON_OBJS)
-$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(COMMON_OBJS)
+$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(COMMON_OBJS)
 
 $(PROGRAMS):
 	$(CC) $(LDFLAGS) -o $@ $^

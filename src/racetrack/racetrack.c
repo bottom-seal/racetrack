@@ -243,7 +243,16 @@ static int cluster_start(struct cluster *c, const struct options *o)
 {
     char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
                      "-a", (char *)o->gap1, "-b", (char *)o->gap2, NULL };
-    int rc = posix_spawn(&c->pid, o->cluster_path, NULL, NULL, argv, environ);
+    /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
+     * and cluster_stop() relies on it. */
+    posix_spawnattr_t attr;
+    sigset_t none;
+    sigemptyset(&none);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    int rc = posix_spawn(&c->pid, o->cluster_path, NULL, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         fprintf(stderr, "racetrack: spawn %s: %s\n", o->cluster_path, strerror(rc));
         return -1;

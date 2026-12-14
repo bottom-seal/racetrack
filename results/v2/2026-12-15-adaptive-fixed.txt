@@ -1,0 +1,8 @@
+racetrack -A, mode fixed, injector pio
+adaptive search 0..30000 ns: coarse step 2000 ns x3, bisect to 50 ns x5, band 9 points x20
+zones (edges at the 50 % points):
+  OK              0 ..     30000 ns
+transitions:
+  none
+shots: 48 (coarse 48, bisect 0, band 0) in 0.0 s
+uniform sweep at 50 ns x5: 3005 shots, 62.6x the adaptive search

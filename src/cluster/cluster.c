@@ -1,8 +1,12 @@
 /*
  * cluster: a simulated instrument-cluster display process with a sleep/wake cycle.
- * Each RT_CYCLE message runs one cycle: draw, tear the display down, sleep, wake on GPIO27.
+ * Each RT_CYCLE message runs one cycle: draw, tear the display down, sleep, wake on the wake pin.
  *
- *   cluster -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms]
+ *   cluster -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms] [-w 27|23]
+ *
+ * -w: the wake pin. 27 (default) is the external injector's; 23 is driven by the PIO injector inside
+ * RP1 (racetrack -I pio), which owns that pin's function: the cluster then only enables its edge
+ * interrupt and does not reconfigure it (rp1_setup_pins()).
  *
  * naive: a wake-interrupt thread draws a splash and signals only a sleeping main thread, so a wake
  *        during teardown is lost, or crashes the process when the display buffer is unmapped.
@@ -123,7 +127,7 @@ static void *naive_wake_thread(void *arg)
     for (;;) {
         if (InterruptWait(0, NULL) == -1)
             continue;
-        if (!rp1_wake_edge_latched(NULL)) {  /* another GPIO bank 0 source: keep a GPIO27 edge */
+        if (!rp1_wake_edge_latched(NULL)) {  /* another GPIO bank 0 source: keep a wake edge */
             rp1_irq_iack();
             InterruptUnmask(RP1_WAKE_IRQ, id);
             continue;
@@ -245,7 +249,7 @@ static int fixed_wait_wake(void)
             continue;
         }
         if (msg.pulse.code == RT_PULSE_WAKE && !rp1_wake_edge_latched(NULL)) {
-            rp1_irq_iack();  /* another GPIO bank 0 source: keep a GPIO27 edge */
+            rp1_irq_iack();  /* another GPIO bank 0 source: keep a wake edge */
             InterruptUnmask(RP1_WAKE_IRQ, fixed_irq_id);
             continue;
         }
@@ -337,7 +341,7 @@ static void serve(void)
 
 static void usage(const char *prog)
 {
-    fprintf(stderr, "usage: %s -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms]\n", prog);
+    fprintf(stderr, "usage: %s -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms] [-w 27|23]\n", prog);
     exit(2);
 }
 
@@ -345,12 +349,16 @@ static void parse_args(int argc, char **argv)
 {
     const char *mode_name = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "m:a:b:D:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:a:b:D:w:")) != -1) {
         switch (opt) {
         case 'm': mode_name = optarg; break;
         case 'a': gap1_us = (unsigned)strtoul(optarg, NULL, 0); break;
         case 'b': gap2_us = (unsigned)strtoul(optarg, NULL, 0); break;
         case 'D': demo_ms = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'w':
+            if (rp1_set_wake_pin((unsigned)strtoul(optarg, NULL, 0)) == -1)
+                usage(argv[0]);
+            break;
         default: usage(argv[0]);
         }
     }
@@ -479,8 +487,8 @@ int main(int argc, char **argv)
     attach_name();  /* a client that can connect gets a cluster that is ready */
     rp1_led_set(1);
 
-    printf("cluster: %s mode, gap1 %u us, gap2 %u us, serving '%s'\n",
-           mode == MODE_NAIVE ? "naive" : "fixed", gap1_us, gap2_us, RT_NAME);
+    printf("cluster: %s mode, gap1 %u us, gap2 %u us, wake GPIO%u, serving '%s'\n",
+           mode == MODE_NAIVE ? "naive" : "fixed", gap1_us, gap2_us, rp1_wake_pin(), RT_NAME);
     fflush(stdout);
     serve();
     return 0;

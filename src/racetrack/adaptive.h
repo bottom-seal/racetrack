@@ -1,0 +1,72 @@
+/*
+ * adaptive.h: the adaptive race hunter (racetrack -A). Pure search logic, no hardware: it asks a
+ * callback for one shot at a delay and gets the shot's class back. racetrack.c runs real shots,
+ * test/adaptive_test.c runs a simulated race on the host.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef ADAPTIVE_H
+#define ADAPTIVE_H
+
+#include <stdio.h>
+
+#define AD_CLASSES   4    /* a class is a small int 0..AD_CLASSES-1 (racetrack: enum shot_result) */
+#define AD_MAX_EDGES 32
+#define AD_MAX_GRID  33   /* band_points upper limit */
+
+/* One shot at delay_ns: returns its class, or -1 to stop the search (stop request, dead cluster). */
+typedef int (*ad_shot_fn)(void *arg, long long delay_ns);
+
+struct ad_params {
+    long long start_ns, stop_ns;
+    long long coarse_step_ns;   /* coarse pass spacing */
+    int coarse_shots;           /* shots per coarse point */
+    long long resolution_ns;    /* bisect until the bracket is this narrow */
+    long long quantum_ns;       /* injector step: every probed delay is a multiple of it */
+    int k;                      /* shots per bisection probe */
+    int band_points;            /* grid points across a transition band */
+    int band_shots;             /* shots per grid point where the outcome changes (k elsewhere) */
+    const char *const *names;   /* class names for the log and the summary */
+    FILE *log;                  /* one line per probe point, may be NULL */
+};
+
+/* Defaults for everything but start/stop/names/log. */
+void ad_defaults(struct ad_params *p);
+
+/* A transition from class left to class right. p50 is where the fraction of left-class shots
+ * crosses 50 %, p90/p10 where it crosses 90 % and 10 % (p90 <= p50 <= p10). */
+struct ad_edge {
+    int left, right;
+    long long lo_ns, hi_ns;     /* final bisection bracket */
+    long long p90_ns, p50_ns, p10_ns;
+    long long se_ns;            /* standard error of p50 (for a sharp edge: +- grid_step_ns / 2) */
+    long long grid_step_ns;     /* spacing of the last band grid */
+    int sharp;                  /* < 2 mixed grid points: the width is only an upper bound */
+    int clipped;                /* the 90 % or 10 % level was not reached inside the grid */
+};
+
+struct ad_zone {
+    int cls;
+    long long from_ns, to_ns;
+};
+
+struct ad_result {
+    struct ad_edge edges[AD_MAX_EDGES];
+    int n_edges;
+    struct ad_zone zones[AD_MAX_EDGES + 1];
+    int n_zones;
+    long shots, coarse_shots, bisect_shots, band_shots;
+    double seconds;
+    int stopped;                /* the callback asked to stop; the result is partial */
+};
+
+/* Runs the search. Returns 0 when done, 1 when stopped early. */
+int ad_search(const struct ad_params *p, ad_shot_fn shot, void *arg, struct ad_result *r);
+
+/* Shots a uniform sweep with the same resolution and k shots per point would take. */
+long ad_uniform_shots(const struct ad_params *p);
+
+/* Human-readable summary: zones, transition bands, shots used, comparison with a uniform sweep. */
+void ad_print_summary(FILE *f, const struct ad_params *p, const struct ad_result *r);
+
+#endif

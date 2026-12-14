@@ -1,0 +1,11 @@
+racetrack -A, mode naive, injector pio
+adaptive search 0..30000 ns: coarse step 2000 ns x3, bisect to 50 ns x5, band 9 points x20
+zones (edges at the 50 % points):
+  LOST            0 ..      8640 ns
+  CRASH        8640 ..     21730 ns
+  OK          21730 ..     30000 ns
+transitions:
+  LOST -> CRASH: 50 % at 8640 +- 128 ns, 10-90 % width 2834 ns (7306 .. 10140), bisect bracket 9125 .. 9155, grid 500 ns
+  CRASH -> OK: 50 % at 21730 +- 119 ns, 10-90 % width 2400 ns (20580 .. 22980), bisect bracket 22465 .. 22500, grid 500 ns
+shots: 393 (coarse 48, bisect 60, band 285) in 5.5 s
+uniform sweep at 50 ns x5: 3005 shots, 7.6x the adaptive search

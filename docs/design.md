@@ -57,6 +57,44 @@ With it, the two editions have distinct roles:
 - **PIO edition:** on-board adaptive hunter. Finds the window edges in seconds, needs no extra hardware, and is
   **cross-checked against the Pico edition** (if both instruments see the same window, the result is trustworthy).
 
+## Adaptive search (racetrack -A)
+
+The race hunter of the PIO edition. A uniform sweep spends most of its shots where nothing changes
+(0-7 us is LOST every time, 24-30 us OK every time). `racetrack -A` lets QNX choose every next delay from
+the results so far and spends the shots on the edges. The search is pure logic in
+`src/racetrack/adaptive.c` (a shot callback, no hardware), so it is unit-tested on the host
+(`make test-host`) against a simulated noisy race.
+
+1. **Coarse pass.** 3 shots every `-t` ns (default 2 us) from `-s` to `-e`; each point gets its majority
+   class (LOST, CRASH, OK; NOWAKE is a class of its own).
+2. **Bisection.** For each pair of neighbouring coarse points with different classes A | B: probe the
+   middle with `-r` shots (default 5), keep the half whose ends still differ, until the bracket is `-R` ns
+   wide (default 50; delays are multiples of the injector step, 5 ns PIO / 8 ns probe). Near an edge the
+   outcome is random, so "the middle is A" means "most shots were A": the bisection converges on the
+   delay where A is seen half the time. A third class in the middle is a zone the coarse pass stepped
+   over: both new edges are bisected.
+3. **Transition band.** 9 delays over +-`-t` around the bracket, 5 shots each, then up to 20 where the
+   outcome changes. The fraction p = A / (A + B) is made non-increasing (pool adjacent violators). The
+   edge is the area under p (Spearman-Kaerber estimate of the 50 % point, with its standard error); the
+   band's width is the distance between the 90 % and 10 % points. If the edge is sharper than the grid,
+   one more grid around the bracket, spaced at the resolution.
+
+Output: the usual CSV row for every shot (delays in search order), and a summary on stderr and in `-J`:
+zones from one 50 % point to the next, each band with its 50 % point +- standard error and 10-90 %
+width, shots used and time, and the shots a uniform sweep at the same resolution would need.
+
+Host test (`make test-host`, 200 seeded runs per race, defaults):
+
+| Simulated race | 50 % point error (rms / worst) | reported +- | shots (avg) | uniform 50 ns x5 |
+|---|---|---|---|---|
+| LOST < 8.5 us +-0.7, CRASH < 22.3 us +-0.5, OK (0-30 us) | 113 / 310 ns, 93 / 280 ns | 97, 83 ns | 349 | 3005 (8.6x) |
+| sharp (sigma 20 ns): LOST < 6.3 us, hidden NOWAKE < 7.5 us, OK | 5 / 13 ns, 5 / 10 ns | 5 ns | 450 | 3005 (6.7x) |
+| CRASH < 1.2 us +-0.3, OK (0-20 us) | 58 / 180 ns | 57 ns | 168 | 2005 (11.9x) |
+
+Limits: the 10-90 % width comes from a 9-point grid and is rough (off by up to 76 % in the test); a
+zone narrower than the coarse step is only found if a bisection probe lands in it; a band wider than
++-`-t` is clipped (the summary says so: rerun with a larger `-t`).
+
 ## Plan and fallback
 
 1. Racetrack core + Pico backend, end to end, with a first race-window plot. **Guaranteed submission.**

@@ -39,8 +39,12 @@
  * (RP1 peripherals datasheet; Linux pinctrl-rp1.c uses the same offset). */
 #define BANK_PCIE_INTE 0x11cu
 
-/* sys_rio0: RIO_OUT at offset 0 drives the outputs of pins in RIO mode (RP1 peripherals datasheet). */
+/* sys_rio0: RIO_OUT at offset 0 drives the outputs of pins in RIO mode, RIO_IN at 0x8 reads every
+ * pin's input level whatever its function (RP1 peripherals datasheet). */
 #define RIO_OUT 0x0u
+#define RIO_IN  0x8u
+#define CTRL_FUNCSEL_MASK 0x1fu
+#define FUNCSEL_PIO       7u
 
 /* MSI-X vector config registers: MSIX_CFG(v) at 0x08 + 4v, bit 0 ENABLE, bit 2 IACK, bit 3 IACK_EN
  * (Linux drivers/mfd/rp1.c). BSP msix-rp1/main.c: MSI-X SET alias is +0x800. */
@@ -62,6 +66,7 @@
 
 static uintptr_t gpio, rio, msix;
 static uint64_t cycles_per_sec;
+static unsigned wake_pin = RP1_PIN_WAKE;
 
 static uintptr_t map_regs(uint64_t pa, size_t len)
 {
@@ -97,14 +102,56 @@ static int run_tool(const char *cmd)
     return rc == 0 ? 0 : -1;
 }
 
+int rp1_set_wake_pin(unsigned pin)
+{
+    if (pin != RP1_PIN_WAKE && pin != RP1_PIN_WAKE_PIO)
+        return -1;
+    wake_pin = pin;
+    return 0;
+}
+
+unsigned rp1_wake_pin(void)
+{
+    return wake_pin;
+}
+
+/* GPIO23 belongs to the PIO injector (funcsel 7, PIO drives it high when idle). gpio-rp1 would set
+ * its funcsel to RIO and cut PIO off, so it is left alone here: only rp1_wake_irq_enable() touches it,
+ * and that writes just the CTRL interrupt bits (through the SET/CLR aliases), never FUNCSEL. */
+static void check_pio_wake_pin(void)
+{
+    uint32_t fn = in32(gpio + GPIO_CTRL(wake_pin)) & CTRL_FUNCSEL_MASK;
+    if (fn == FUNCSEL_PIO)
+        printf("rp1: wake pin GPIO%u is driven by PIO (funcsel %u), left as it is\n", wake_pin, fn);
+    else
+        fprintf(stderr, "rp1: wake pin GPIO%u has funcsel %u, not PIO (%u): no wakes until the PIO injector "
+                "(racetrack -I pio) owns it\n", wake_pin, fn, FUNCSEL_PIO);
+}
+
 int rp1_setup_pins(void)
 {
-    int rc = run_tool("gpio-rp1 set 27 ip pu");
-    if (run_tool("gpio-rp1 set 17 op pn dl") != 0)
+    int rc = 0;
+    if (wake_pin == RP1_PIN_WAKE)
+        rc = run_tool("gpio-rp1 set 27 ip pu");
+    else
+        check_pio_wake_pin();
+    if (rp1_setup_marker() != 0)
         rc = -1;
     if (run_tool("gpio-rp1 set 22 op pn dl") != 0)
         rc = -1;
     return rc;
+}
+
+int rp1_setup_marker(void)
+{
+    return run_tool("gpio-rp1 set 17 op pn dl");
+}
+
+int rp1_pin_level(unsigned pin)
+{
+    if (!rio || pin > 27u)
+        return -1;
+    return (int)((in32(rio + RIO_IN) >> pin) & 1u);
 }
 
 int rp1_wake_irq_route(void)
@@ -129,10 +176,10 @@ int rp1_wake_irq_route(void)
 
 void rp1_wake_irq_enable(void)
 {
-    out32(gpio + RP1_CLR + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQEN_FALLING | CTRL_IRQEN_RISING);
-    out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
-    out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQEN_FALLING);
-    out32(gpio + RP1_SET + BANK_PCIE_INTE, 1u << RP1_PIN_WAKE);
+    out32(gpio + RP1_CLR + GPIO_CTRL(wake_pin), CTRL_IRQEN_FALLING | CTRL_IRQEN_RISING);
+    out32(gpio + RP1_SET + GPIO_CTRL(wake_pin), CTRL_IRQRESET);
+    out32(gpio + RP1_SET + GPIO_CTRL(wake_pin), CTRL_IRQEN_FALLING);
+    out32(gpio + RP1_SET + BANK_PCIE_INTE, 1u << wake_pin);
     /* With IACK_EN the vector sends one MSI per assertion, then waits for IACK (same value as msix-rp1). */
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_ENABLE | MSIX_CFG_IACK_EN);
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
@@ -140,7 +187,7 @@ void rp1_wake_irq_enable(void)
 
 void rp1_wake_ack(void)
 {
-    out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
+    out32(gpio + RP1_SET + GPIO_CTRL(wake_pin), CTRL_IRQRESET);
     rp1_irq_iack();
 }
 
@@ -149,11 +196,11 @@ void rp1_irq_iack(void)
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
 }
 
-/* GIC 160 is shared by all of GPIO bank 0, so check that this interrupt is GPIO27's falling edge.
+/* GIC 160 is shared by all of GPIO bank 0, so check that this interrupt is the wake pin's falling edge.
  * STATUS bit 20 latches a falling edge until IRQRESET (RP1 peripherals datasheet). */
 int rp1_wake_edge_latched(uint32_t *status)
 {
-    uint32_t st = in32(gpio + GPIO_STATUS(RP1_PIN_WAKE));
+    uint32_t st = in32(gpio + GPIO_STATUS(wake_pin));
     if (status)
         *status = st;
     return (st & STATUS_FALLING) != 0;

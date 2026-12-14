@@ -6,7 +6,14 @@
  *   racetrack -m naive|fixed -i <tty> | -I pio  -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>
  *             [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
  *   racetrack -d -i <tty> | -I pio  [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
+ *   racetrack -m naive|fixed -i <tty> | -I pio  -A -s <start_ns> -e <stop_ns> [-t <coarse_step_ns>]
+ *             [-r <k>] [-R <resolution_ns>] [-J summary.txt] [-o out.csv] ...
  *   racetrack -I pio -T
+ *
+ * -A hunts the zone edges instead of sweeping uniformly (adaptive.c): a coarse pass every -t ns
+ * (default 2000), bisection of every change between neighbours down to -R ns (default 50) with -r
+ * shots per probe (default 5), then a dense sample across each transition band. The CSV gets every
+ * shot as usual (delays in search order); the summary of zones and bands goes to stderr and -J.
  *
  * Injectors: -i <tty> is the external probe on a serial port, which drives GPIO27. -I pio is a PIO
  * program inside RP1 (src/common/inj_pio.c) that drives GPIO23; the spawned cluster gets -w 23. It
@@ -40,6 +47,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "adaptive.h"
 #include "inj_pio.h"
 #include "racetrack.h"
 #include "rp1.h"
@@ -549,6 +557,68 @@ static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, vo
     return stop || stop_requested;
 }
 
+/* ---- -A: adaptive search ---- */
+
+_Static_assert(AD_CLASSES == SHOT_RESULTS, "adaptive.c classes are enum shot_result");
+
+struct hunt {
+    struct cluster *c;
+    const struct options *o;
+    shot_fn on_shot;
+    void *arg;
+    struct counts *total;
+    struct restarts *restarts;
+    int dead;  /* the cluster did not come back after a crash */
+};
+
+/* One shot for ad_search(): run, record, restart the cluster after a crash. Returns the result. */
+static int hunt_shot(void *arg, long long delay_ns)
+{
+    struct hunt *h = arg;
+    struct shot s;
+    if (h->dead || stop_requested || run_shot(h->c, delay_ns, &s) == -1)
+        return -1;
+    h->total->result[s.result]++;
+    h->total->inj[s.inj]++;
+    if (h->on_shot(h->arg, delay_ns, &s))
+        return -1;
+    if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(h->c, h->o, h->restarts) == -1)
+        h->dead = 1;  /* this shot counts, the next one stops the search */
+    return (int)s.result;
+}
+
+/* Returns 1 if the search ended early, 0 if it ran to the end. */
+static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, void *arg, struct counts *total,
+                struct restarts *restarts)
+{
+    struct ad_params p;
+    ad_defaults(&p);
+    p.start_ns = o->start_ns;
+    p.stop_ns = o->stop_ns;
+    p.coarse_step_ns = o->step_ns;
+    p.k = o->repeats;
+    p.resolution_ns = o->resolution_ns;
+    p.quantum_ns = use_pio ? INJ_PIO_NS_PER_CYCLE : INJ_STEP_NS;
+    p.names = result_names;
+    p.log = progress;
+
+    struct hunt h = { c, o, on_shot, arg, total, restarts, 0 };
+    static struct ad_result r;
+    int rc = ad_search(&p, hunt_shot, &h, &r);
+    ad_print_summary(stderr, &p, &r);
+    if (o->summary_path) {
+        FILE *f = fopen(o->summary_path, "w");
+        if (f == NULL) {
+            fprintf(stderr, "racetrack: open %s: %s\n", o->summary_path, strerror(errno));
+        } else {
+            fprintf(f, "racetrack -A, mode %s, injector %s\n", o->mode, use_pio ? "pio" : o->tty);
+            ad_print_summary(f, &p, &r);
+            fclose(f);
+        }
+    }
+    return rc || stop_requested;
+}
+
 int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts *total,
               struct restarts *restarts)
 {
@@ -557,7 +627,7 @@ int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts
         cluster_stop(&c);
         return -1;
     }
-    int rc = sweep(&c, o, on_shot, arg, total, restarts);
+    int rc = o->adaptive ? hunt(&c, o, on_shot, arg, total, restarts) : sweep(&c, o, on_shot, arg, total, restarts);
     cluster_stop(&c);
     return rc;
 }
@@ -584,14 +654,18 @@ static void usage(const char *prog)
             "usage: %s -m naive|fixed -i <tty>|-I pio -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
             "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
             "       %s -d -i <tty>|-I pio [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
+            "       %s -m naive|fixed -i <tty>|-I pio -A -s <start_ns> -e <stop_ns> [-t coarse_step_ns] [-r k]\n"
+            "          [-R resolution_ns] [-J summary.txt] [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
             "       %s -I pio -T\n"
+            "  -A  adaptive: coarse pass every -t ns (2000) x3, bisect each change to -R ns (50) with -r (5)\n"
+            "      shots per probe, then sample each transition band; summary on stderr and to -J\n"
             "  -i  external injector on this serial port, wake on GPIO27\n"
             "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
             "      the slm component waits (cluster-naive-demo), give the same value to label the output.\n"
-            "      Restart times then include it; shot results are unaffected\n", prog, prog, prog);
+            "      Restart times then include it; shot results are unaffected\n", prog, prog, prog, prog);
     exit(2);
 }
 
@@ -600,9 +674,12 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTm:i:I:s:e:t:r:o:a:b:c:D:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAm:i:I:s:e:t:r:o:a:b:c:D:R:J:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
+        case 'A': o->adaptive = 1; break;
+        case 'R': o->resolution_ns = strtoll(optarg, NULL, 0); break;
+        case 'J': o->summary_path = optarg; break;
         case 'T': o->selftest = 1; break;
         case 'I':
             if (strcmp(optarg, "pio") != 0)
@@ -631,8 +708,18 @@ static void parse_args(int argc, char **argv, struct options *o)
     if (o->daemon && o->mode == NULL)
         o->mode = "naive";
     int mode_ok = o->mode && (strcmp(o->mode, "naive") == 0 || strcmp(o->mode, "fixed") == 0);
-    if (!mode_ok)
+    if (!mode_ok || (o->adaptive && o->daemon))
         usage(argv[0]);
+    if (o->adaptive) {  /* defaults for the coarse step, shots per probe, resolution */
+        if (o->step_ns == 0)
+            o->step_ns = 2000;
+        if (o->repeats == 0)
+            o->repeats = 5;
+        if (o->resolution_ns == 0)
+            o->resolution_ns = 50;
+        if (o->resolution_ns < 0)
+            usage(argv[0]);
+    }
     if (!o->daemon && (o->start_ns < 0 || o->stop_ns < o->start_ns || o->step_ns <= 0 || o->repeats <= 0))
         usage(argv[0]);
 }

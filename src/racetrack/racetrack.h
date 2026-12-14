@@ -30,6 +30,9 @@ struct options {
     int pio;       /* -I pio: PIO injector, wake on GPIO23 */
     int selftest;  /* -T: only run the PIO injector's self-test */
     unsigned demo_ms;  /* -D: slowed restart for the demo video, 0 = off */
+    int adaptive;      /* -A: adaptive search (adaptive.c) instead of the uniform sweep */
+    long long resolution_ns;   /* -R: bisection target with -A */
+    const char *summary_path;  /* -J: also write the -A summary here */
 };
 
 struct shot {

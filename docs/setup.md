@@ -103,26 +103,23 @@ The image is `build/ifs-racetrack.bin`.
 
 4. Optional: to join WiFi, put a `wpa_supplicant.conf` on the boot partition. The image mounts that partition at `/var/boot` and starts WiFi only when the file exists.
 
-TODO(check): how the SD card's boot partition was first prepared (BSP image, or Raspberry Pi firmware files copied by hand).
+The boot partition also needs the Raspberry Pi 5 firmware files and device trees.
+The simplest way to get them is to write the QNX 8.0 quick-start image for the Raspberry Pi 5 to the card first, then add `ifs-racetrack.bin` next to it.
 
 ## Check the wiring
 
-Boot the Pi and log in on the console. Run both checks:
+Boot the Pi and log in on the console. Run one short sweep in fixed mode, where every shot should be OK:
 
-1. Marker out of the Pi. On the injector's serial port, send `COUNT 5000`. On the Pi, toggle GPIO17:
+```sh
+racetrack -m fixed -i /dev/serusb1 -s 30000 -e 30000 -t 1000 -r 3
+```
 
-	```sh
-	gpio-rp1 set 17 op dh
-	gpio-rp1 set 17 op dl
-	```
-
-	The injector counts the edges.
-
-2. Wake into the Pi. Send `PULSE` to the injector. The Pi sees a falling edge on GPIO27.
-
-TODO(check): which tool the injector commands are sent from for this check (a PC terminal on the probe's USB port, or the Pi on `/dev/serusb1`), and how the GPIO27 edge is observed on the Pi.
-
-If only the second check works, swap the orange and yellow wires.
+| Output | Meaning |
+|---|---|
+| `OK 3` and `injector MISS 0` | Wiring is correct. |
+| `injector MISS 3` | The injector never saw the marker. Check the yellow wire on pin 11. |
+| `NOWAKE 3` with `injector MISS 0` | The pulse never reached the Pi. Check the orange wire on pin 13. |
+| Both of the above | Orange and yellow are probably swapped, or ground (pin 9) is missing. |
 
 ## Run a sweep
 
@@ -136,7 +133,14 @@ racetrack -m naive -i /dev/serusb1 -s <start_ns> -e <stop_ns> -t <step_ns> -r <r
 
 Use `-m fixed` for the fixed version.
 
-TODO(check): how to copy `out.csv` off the Pi (for example, `scp` over WiFi or Ethernet).
+To copy the CSV off the Pi, write it to the boot partition, which the image mounts at `/var/boot`:
+
+```sh
+cp out.csv /var/boot/
+```
+
+Then power off, and read the file from the SD card on your PC.
+If the Pi is on WiFi, you can use `scp` instead. The image's `sshd` allows root login with a key only, so add your public key to `/root/.ssh/authorized_keys` first.
 
 ### Run it as a resource manager
 

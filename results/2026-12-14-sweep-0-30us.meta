@@ -4,5 +4,5 @@ board: Raspberry Pi 5
 os: QNX 8.0, BSP 738
 sweep: wake delay 0–30 µs in 1 µs steps, 10 shots per delay, naive then fixed
 gaps: gap1 = gap2 = 10 µs
-injector: racetrack-injector 0.1 (Pico), 8 ns delay steps
-binaries: cluster and racetrack built from fix/review at 13b87bd, trace events off
+injector: firmware/injector from this repo at 4887fe8 (Pico SDK 2.1.1), 8 ns delay steps
+binaries: cluster and racetrack built from main at 4887fe8, trace events off

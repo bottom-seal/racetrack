@@ -438,6 +438,10 @@ int main(void)
                curves[i]->title, t.onset[0], t.p50[0][0], t.p50[0][1]);
         run_quick("w1000", curve_shot, (void *)curves[i], &t, cost_w1000, 200, 18, 1);
         run_quick("20 ms LOST", curve_shot, (void *)curves[i], &t, cost_default, 100, 18, 0);
+        if (i == 0) {  /* what more shots buy (racetrack -A -Q -r 30, -r 50) */
+            run_quick("w1000", curve_shot, (void *)curves[i], &t, cost_w1000, 100, 30, 0);
+            run_quick("w1000", curve_shot, (void *)curves[i], &t, cost_w1000, 100, 50, 0);
+        }
     }
     printf("\n");
     printf("%s (%d failed checks)\n", failures ? "FAIL" : "PASS", failures);

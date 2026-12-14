@@ -108,6 +108,11 @@ static void *naive_wake_thread(void *arg)
     for (;;) {
         if (InterruptWait(0, NULL) == -1)
             continue;
+        if (!rp1_wake_edge_latched(NULL)) {  /* another GPIO bank 0 source */
+            rp1_wake_ack();
+            InterruptUnmask(RP1_WAKE_IRQ, id);
+            continue;
+        }
         rp1_wake_ack();
         atomic_store(&t_wake, ClockCycles());
         atomic_store(&wake_pending, 1);
@@ -218,6 +223,10 @@ static int fixed_wait_wake(void)
         }
         if (rcvid > 0) {
             MsgError(rcvid, EBUSY);
+            continue;
+        }
+        if (msg.pulse.code == RT_PULSE_WAKE && !rp1_wake_edge_latched(NULL)) {
+            fixed_ack_wake();  /* another GPIO bank 0 source */
             continue;
         }
         if (msg.pulse.code == RT_PULSE_WAKE) {

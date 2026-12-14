@@ -29,6 +29,7 @@ void rp1_wake_irq_enable(void);
 void rp1_wake_ack(void);
 
 /* Drive the GPIO17 marker; a single register write. */
+int rp1_wake_edge_latched(uint32_t *status);
 void rp1_marker_set(int high);
 
 uint64_t rp1_cycles_per_sec(void);

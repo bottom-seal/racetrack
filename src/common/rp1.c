@@ -28,6 +28,8 @@
 
 /* RP1 peripherals datasheet, io_bank0: GPIOn_STATUS at 8n, GPIOn_CTRL at 8n+4. */
 #define GPIO_CTRL(n) ((n) * 8u + 4u)
+#define GPIO_STATUS(n) ((n) * 8u)
+#define STATUS_FALLING (1u << 20)
 /* GPIOn_CTRL IRQMASK_EDGE_LOW (bit 20) = falling edge, IRQMASK_EDGE_HIGH (bit 21) = rising edge,
  * IRQRESET (bit 28) clears the latched edge (also Linux drivers/pinctrl/pinctrl-rp1.c). */
 #define CTRL_IRQEN_FALLING (1u << 20)
@@ -47,6 +49,13 @@
 #define MSIX_CFG_ENABLE  0x1u
 #define MSIX_CFG_IACK    0x4u
 #define MSIX_CFG_IACK_EN 0x8u
+
+/* msix-rp1 sets GIC edge mode only for the vectors it knows, not vector 0 (BSP msix-rp1/main.c
+ * gic_set_msi_irq_edge, MIP_INT_CFGL_HOST). Without it, wakes that come close together are lost. */
+#define MIP_PA         0x1000130000UL
+#define MIP_CFGL_HOST  0x20u
+#define GICD_ICFGR_PA  (0x107fff9000UL + 0xc00u)
+#define GIC_WAKE_SPI   160u
 
 static uintptr_t gpio, rio, msix;
 static uint64_t cycles_per_sec;
@@ -86,8 +95,21 @@ int rp1_setup_pins(void)
     return rc;
 }
 
+static void edge_route_vector0(void)
+{
+    uintptr_t mip = map_regs(MIP_PA, 0x100);
+    uintptr_t icfgr = map_regs(GICD_ICFGR_PA, 64 * 4);
+    if (mip)
+        out32(mip + MIP_CFGL_HOST, in32(mip + MIP_CFGL_HOST) | 1u);
+    if (icfgr) {
+        uint32_t off = (GIC_WAKE_SPI / 16u) * 4u, bit = 0x2u << ((GIC_WAKE_SPI % 16u) * 2u);
+        out32(icfgr + off, in32(icfgr + off) | bit);
+    }
+}
+
 void rp1_wake_irq_enable(void)
 {
+    edge_route_vector0();
     out32(gpio + RP1_CLR + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQEN_FALLING | CTRL_IRQEN_RISING);
     out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
     out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQEN_FALLING);
@@ -101,6 +123,16 @@ void rp1_wake_ack(void)
 {
     out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
+}
+
+/* GIC 160 is shared by all of GPIO bank 0, so check that this interrupt is GPIO27's falling edge.
+ * STATUS bit 20 latches a falling edge until IRQRESET (RP1 peripherals datasheet). */
+int rp1_wake_edge_latched(uint32_t *status)
+{
+    uint32_t st = in32(gpio + GPIO_STATUS(RP1_PIN_WAKE));
+    if (status)
+        *status = st;
+    return (st & STATUS_FALLING) != 0;
 }
 
 void rp1_marker_set(int high)

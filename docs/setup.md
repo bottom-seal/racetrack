@@ -22,15 +22,27 @@ Software, on a Linux or WSL2 host:
 - QNX SDP 8.0, installed in `~/qnx800`.
 - The Raspberry Pi 5 BSP 738, built as its own instructions describe. The image build reuses its `images` and `install` directories.
 - Python 3, to regenerate the results.
+- Pico SDK 2.x, Arm GNU Toolchain and CMake, to build the injector firmware.
 - Java 11 or later and `tla2tools.jar`, to check the model. These are optional.
 
 ## Flash the injector firmware
 
-The firmware is not in this repo.
-TODO(check): firmware source and location of the `.uf2` file.
+The firmware is in `firmware/injector/`. It needs the Pico SDK 2.x, the Arm GNU Toolchain (`arm-none-eabi-gcc`) and CMake.
 
-1. Hold **BOOTSEL** on the injector probe and connect it to your PC over USB.
-2. Copy the `.uf2` file to the drive that appears.
+1. Build it:
+
+   ```sh
+   export PICO_SDK_PATH=/path/to/pico-sdk
+   cmake -S firmware/injector -B build/injector -DPICO_BOARD=pico
+   cmake --build build/injector
+   ```
+
+2. Hold **BOOTSEL** on the injector probe and connect it to your PC over USB.
+   A drive named `RPI-RP2` appears.
+   If the probe already runs this firmware, opening its serial port at 1200 baud does the same without the button.
+3. Copy `build/injector/racetrack_injector.uf2` to that drive.
+   The probe restarts with the new firmware.
+4. Check it: send `INFO` on the probe's serial port. The reply starts with `INFO racetrack-injector`.
 
 ## Wire the injector to the Pi
 

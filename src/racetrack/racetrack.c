@@ -8,7 +8,7 @@
  *   racetrack -d -i <tty> | -I pio  [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]
  *   racetrack -m naive|fixed -i <tty> | -I pio  -A -s <start_ns> -e <stop_ns> [-t <coarse_step_ns>]
  *             [-r <k>] [-R <resolution_ns>] [-J summary.txt] [-o out.csv] ...
- *   racetrack -I pio -T
+ *   racetrack -I pio -T | -K <shots>
  *
  * -A hunts the zone edges instead of sweeping uniformly (adaptive.c): a coarse pass every -t ns
  * (default 2000), bisection of every change between neighbours down to -R ns (default 50) with -r
@@ -733,11 +733,12 @@ static void usage(const char *prog)
             "       %s -d -i <tty>|-I pio [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
             "       %s -m naive|fixed -i <tty>|-I pio -A -s <start_ns> -e <stop_ns> [-t coarse_step_ns] [-r k]\n"
             "          [-R resolution_ns] [-J summary.txt] [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
-            "       %s -I pio -T\n"
+            "       %s -I pio -T | -K shots\n"
             "  -A  adaptive: coarse pass every -t ns (2000) x3, bisect each change to -R ns (50) with -r (5)\n"
             "      shots per probe, then sample each transition band; summary on stderr and to -J\n"
             "  -i  external injector on this serial port, wake on GPIO27\n"
-            "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only\n"
+            "  -I pio  PIO injector inside RP1, wake on GPIO23 (cluster -w 23); -T: self-test only;\n"
+            "      -K: shots at 0..30 us with racetrack driving the marker, for a logic analyzer\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
@@ -751,13 +752,14 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTAm:i:I:s:e:t:r:o:a:b:c:D:R:J:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
         case 'A': o->adaptive = 1; break;
         case 'R': o->resolution_ns = strtoll(optarg, NULL, 0); break;
         case 'J': o->summary_path = optarg; break;
         case 'T': o->selftest = 1; break;
+        case 'K': o->calibrate = atoi(optarg); break;
         case 'I':
             if (strcmp(optarg, "pio") != 0)
                 usage(argv[0]);
@@ -778,9 +780,9 @@ static void parse_args(int argc, char **argv, struct options *o)
         default: usage(argv[0]);
         }
     }
-    if ((o->pio == 0) == (o->tty == NULL) || (o->selftest && !o->pio))
-        usage(argv[0]);  /* exactly one injector; -T needs the PIO one */
-    if (o->selftest)
+    if ((o->pio == 0) == (o->tty == NULL) || ((o->selftest || o->calibrate) && !o->pio) || o->calibrate < 0)
+        usage(argv[0]);  /* exactly one injector; -T and -K need the PIO one */
+    if (o->selftest || o->calibrate)
         return;
     if (o->daemon && o->mode == NULL)
         o->mode = "naive";
@@ -865,6 +867,8 @@ int main(int argc, char **argv)
             return 1;
         if (o.selftest)
             return 0;
+        if (o.calibrate)
+            return inj_pio_calibrate(o.calibrate) == -1;
     } else if (inj_open(o.tty) == -1 || inj_setup() == -1) {
         return 1;
     }

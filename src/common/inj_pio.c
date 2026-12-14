@@ -255,6 +255,45 @@ static int rx_empty_after(unsigned ms)
     return rp1_pio_sm_fifo_state(&pio, INJ_PIO_SM, 0, NULL, &empty, NULL) == 0 && empty;
 }
 
+static void sleep_ms(unsigned ms)
+{
+    struct timespec ts = { .tv_sec = ms / 1000u, .tv_nsec = (long)(ms % 1000u) * 1000000L };
+    while (nanosleep(&ts, &ts) == -1) {
+    }
+}
+
+int inj_pio_calibrate(int shots)
+{
+    static const long long delays[] = { 0, 1000, 5000, 10000, 15000, 20000, 30000 };
+    enum { N_DELAYS = sizeof delays / sizeof delays[0] };
+    int fired[N_DELAYS] = { 0 };
+    rp1_marker_set(0);
+    sleep_ms(100);
+    for (unsigned i = 0; i < N_DELAYS; i++) {
+        for (int s = 0; s < shots; s++) {
+            if (inj_pio_arm(delays[i]) == -1)
+                return -1;
+            rp1_marker_set(1);
+            spin_us((unsigned)(delays[i] / 1000) + 5u);  /* past the wake pulse's end */
+            rp1_marker_set(0);
+            fired[i] += inj_pio_wait() == INJ_PIO_FIRED;
+            sleep_ms(1);
+        }
+        sleep_ms(20);  /* a gap that separates the groups in the capture */
+    }
+    fprintf(log_out, "calibrate: %d shots per delay, marker GPIO%u rise -> wake GPIO%u fall; expected = "
+            "(N + %d) x %d ns + U[0, %d) ns, mean +%.1f ns. Groups 20 ms apart, shots 1 ms apart.\n",
+            shots, MARKER_PIN, WAKE_PIN, INJ_PIO_OFFSET_CYCLES, INJ_PIO_NS_PER_CYCLE, INJ_PIO_NS_PER_CYCLE,
+            INJ_PIO_NS_PER_CYCLE / 2.0);
+    fprintf(log_out, "calibrate: group requested_ns N nominal_ns expected_mean_ns fired\n");
+    for (unsigned i = 0; i < N_DELAYS; i++) {
+        uint32_t n = inj_pio_count(delays[i]);
+        fprintf(log_out, "calibrate: %u %lld %u %lld %.1f %d/%d\n", i + 1, delays[i], n, inj_pio_delay_ns(n),
+                inj_pio_delay_ns(n) + INJ_PIO_NS_PER_CYCLE / 2.0, fired[i], shots);
+    }
+    return 0;
+}
+
 int inj_pio_selftest(void)
 {
     static const long long delays[] = { 0, 5000, 30000 };

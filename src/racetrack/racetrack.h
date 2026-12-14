@@ -29,6 +29,7 @@ struct options {
     int external;  /* -S: slm runs the cluster; only connect and reconnect */
     int pio;       /* -I pio: PIO injector, wake on GPIO23 */
     int selftest;  /* -T: only run the PIO injector's self-test */
+    int calibrate; /* -K: only fire this many shots per delay for the logic analyzer */
     unsigned demo_ms;  /* -D: slowed restart for the demo video, 0 = off */
     int adaptive;      /* -A: adaptive search (adaptive.c) instead of the uniform sweep */
     long long resolution_ns;   /* -R: bisection target with -A */

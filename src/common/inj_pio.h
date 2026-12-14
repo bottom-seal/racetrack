@@ -57,4 +57,10 @@ enum inj_pio_result inj_pio_wait(void);
  * it stays low, each rising edge must fire one. Prints each step to log. Returns 0 on PASS. */
 int inj_pio_selftest(void);
 
+/* For the logic analyzer (marker GPIO17, wake GPIO23): `shots` shots at each of 0, 1, 5, 10, 15, 20
+ * and 30 us, racetrack driving the marker itself (no cluster), 1 ms between shots, 20 ms between
+ * delays. Prints the expected marker-rise -> wake-fall delay of each group. Returns -1 if a shot
+ * could not be armed. */
+int inj_pio_calibrate(int shots);
+
 #endif

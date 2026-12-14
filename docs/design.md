@@ -139,3 +139,88 @@ set to `SCHED_FIFO` 20, ran each `RT_CYCLE` at racetrack's priority 15, and any 
 (for example the USB serial driver) could preempt it inside the race window. The cluster's channel is
 therefore created with `_NTO_CHF_FIXED_PRIORITY` (`ChannelCreate()`), which keeps the receiver at its own
 priority, and handed to `name_attach()` through `dispatch_create_channel()`.
+
+## V3: any QNX program
+
+Status: built and host-tested (2026-12-15), not yet run on the Pi.
+
+Racetrack is no longer tied to the cluster. A program becomes a target by linking the marker
+library `libracetrack-marker.a` (`src/libmarker/`, header `racetrack/marker.h`). The library holds
+the GPIO17 marker, the wake interrupt on GPIO23 (PIO injector) or GPIO27 (external probe), the status
+LED and the service racetrack talks to. The register code stays in `src/common/rp1.c`, which the
+library contains, so racetrack and the targets share it. The cluster uses the library too.
+
+How to adopt it: mark the code region to probe, take the wake as a pulse on your own channel, and
+return an outcome for each cycle.
+
+```c
+#include <racetrack/marker.h>               /* link: -lracetrack-marker; run as root */
+
+static void cycle(void *arg, rt_cycle_reply_t *r)
+{
+    r->t_marker = rt_mark();                /* GPIO17 high: the probed region starts */
+    do_the_racy_work();                     /* the wake comes some us after the marker */
+    rt_mark_end();
+    r->result = check_my_data() ? RT_OK : RT_CORRUPT;
+}
+int main(void)
+{
+    rt_open(NULL);                          /* pins, RP1 registers, wake pin 23 (or $RACETRACK_WAKE_PIN) */
+    int chid = rt_channel_create();         /* _NTO_CHF_FIXED_PRIORITY: see "server runs at its client's priority" */
+    rt_wake_attach_pulse(chid, 20, RT_PULSE_WAKE);   /* the kernel queues each wake as a pulse */
+    rt_service_attach(chid, "racetrack-myprog");
+    return rt_serve(chid, cycle, NULL);     /* racetrack -P /path/myprog -I pio ... */
+}
+```
+
+A program that takes the wake in its own interrupt thread instead uses `rt_wake_attach_event()` with
+`SIGEV_INTR` and `InterruptWait()`. The interrupt is shared by all of GPIO bank 0, so each interrupt is
+checked: `rt_wake_is_mine()`, then `rt_wake_ack()` ... `rt_wake_unmask()`, or `rt_wake_skip()` if it is
+another pin's (`rt_wake_take()` does all of it).
+
+**Protocol** (`racetrack/marker_proto.h`, plain C, host-tested by `make test-host`): racetrack sends
+`RT_CYCLE` to the target's `name_attach()` service; the reply carries the outcome and the marker and
+wake times (`ClockCycles()`). Outcomes are class numbers that only grow: OK 0, LOST 1, NOWAKE 2,
+CRASH 3 (racetrack's own: the MsgSend failed because the process died), CORRUPT 4. racetrack prints
+them by name, the CSV `result` column carries the name, and `-A` (and `-Q`, whose cost model starts
+CORRUPT at OK's cost and then uses the measured mean per class) treats each as its own class.
+Progress lines always show OK LOST NOWAKE CRASH as before; later classes only when they occur.
+
+**Generic target mode:** `racetrack -P /path/prog [-N service] [-m mode] <injector and sweep options>
+[-- prog args]` spawns the program with `-m mode` and `-W us` (if given) and the args after `--`, sets
+`RACETRACK_WAKE_PIN` (23 with `-I pio`, 27 with `-i`), connects to `racetrack-<prog>` (or `-N`; it passes the name to the program as `RACETRACK_SERVICE`), and
+respawns it after a crash. `-S -N service` connects to a target that slm runs instead
+(`image/slm-racetrack.xml`: `sensorlog-naive`, `sensorlog-fixed`). Without `-P`/`-N` racetrack drives
+the cluster exactly as before.
+
+### The second target: sensorlog
+
+`src/targets/sensorlog/` has a different race from the cluster's use-after-unmap: a sensor logger with
+a double buffer. The wake is the sensor's "sample ready" interrupt; an interrupt thread (priority 30)
+writes the sample (16 words: sequence number, data, checksum) into `buf[fill]`. Each cycle the main
+thread (priority 20) publishes:
+
+| after the marker | main thread | a sample written now (naive) |
+|---|---|---|
+| 0 .. a | acquire | lands in `buf[fill]` before the publish: copied whole, **OK** |
+| a | `pub = fill` | |
+| a .. a+b | copy `buf[pub]`, one word every b/15 | goes into the buffer being copied: torn copy, **CORRUPT** |
+| a+b .. a+b+c | flush the copy (log write) | goes into `buf[pub]`, already copied and never read again: **LOST** |
+| a+b+c | `fill = !pub` (swap), marker low | |
+| later | wait for the sample, publish again | lands in the new buffer, published: **OK** |
+
+The verdict comes from the data, not from a crash: a copy that is neither empty nor the cycle's intact
+sample is CORRUPT; a sample published other than exactly once is LOST; no sample within `-W` is NOWAKE.
+
+Predicted window with the defaults (`-a 5 -b 10 -c 5`), in the time from the marker to the interrupt
+thread's write (racetrack's `pi_delay_ns`): OK below 5 us, CORRUPT 5-15 us, LOST 15-20 us, OK from
+20 us. In injector delay the same borders come earlier by the interrupt latency (`pi_delay_ns -
+delay_ns` of the same shots). `test/sensorlog_test.c` checks this table against a step model of the
+code and that every torn copy is detected.
+
+**fixed** (`-m fixed`): the publish (from `pub = fill` to the swap) and each sample write hold one
+mutex with `PTHREAD_PRIO_INHERIT`. A sample that comes during the publish waits for the swap and goes
+into the new buffer, and while it waits its priority 30 is lent to the main thread, so the wait is
+the rest of the publish and nothing at 21-29 can stretch it. Every delay is OK. It is a different
+QNX fix from the cluster's (interrupt as a queued pulse): there the event must not be lost, here
+the data must not be shared unprotected.

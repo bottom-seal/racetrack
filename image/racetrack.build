@@ -610,6 +610,7 @@ ldqnx-64.so.2=ldqnx-64.so.2
 [+optional] /usr/bin/cluster=/home/lmz/racetrack/build/aarch64le/cluster
 [+optional] /usr/bin/racetrack=/home/lmz/racetrack/build/aarch64le/racetrack
 [+optional] /usr/bin/pio_blink=/home/lmz/racetrack/build/aarch64le/pio_blink
+[+optional] /usr/bin/sensorlog=/home/lmz/racetrack/build/aarch64le/sensorlog
 ## slm config for racetrack -S; not started at boot (run "slm ... /etc/slm-racetrack.xml" by hand)
 [perms=0644] /etc/slm-racetrack.xml=/home/lmz/racetrack/image/slm-racetrack.xml
 

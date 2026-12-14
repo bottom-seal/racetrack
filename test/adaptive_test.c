@@ -16,7 +16,7 @@
 #include "adaptive.h"
 
 enum { OK, LOST, NOWAKE, CRASH };
-static const char *const names[AD_CLASSES] = { "OK", "LOST", "NOWAKE", "CRASH" };
+static const char *const names[AD_CLASSES] = { "OK", "LOST", "NOWAKE", "CRASH", "CORRUPT" };
 
 struct race {
     const char *title;

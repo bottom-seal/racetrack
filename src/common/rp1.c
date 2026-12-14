@@ -1,5 +1,5 @@
 /*
- * rp1.c: RP1 register access for the marker output and the wake interrupt.
+ * rp1.c: RP1 register access for the marker and LED outputs and the wake interrupt.
  * Raw registers are used only because the BSP has no edge-interrupt API for RP1 GPIOs
  * (gpio-rp1 is a CLI); pin configuration itself goes through gpio-rp1.
  *
@@ -73,13 +73,20 @@ static uintptr_t map_regs(uint64_t pa, size_t len)
     return (uintptr_t)p;
 }
 
+int rp1_led_open(void)
+{
+    if (!rio)
+        rio = map_regs(RP1_SYS_RIO0_PA, 0x4000);
+    return rio ? 0 : -1;
+}
+
 int rp1_open(void)
 {
     cycles_per_sec = SYSPAGE_ENTRY(qtime)->cycles_per_sec;
     gpio = map_regs(RP1_IO_BANK0_PA, 0x4000);
-    rio = map_regs(RP1_SYS_RIO0_PA, 0x4000);
     msix = map_regs(RP1_MSIX_PA, 0x1000);
-    return (gpio && rio && msix) ? 0 : -1;
+    int led = rp1_led_open();
+    return (gpio && msix && led == 0) ? 0 : -1;
 }
 
 static int run_tool(const char *cmd)
@@ -94,6 +101,8 @@ int rp1_setup_pins(void)
 {
     int rc = run_tool("gpio-rp1 set 27 ip pu");
     if (run_tool("gpio-rp1 set 17 op pn dl") != 0)
+        rc = -1;
+    if (run_tool("gpio-rp1 set 22 op pn dl") != 0)
         rc = -1;
     return rc;
 }
@@ -153,6 +162,12 @@ int rp1_wake_edge_latched(uint32_t *status)
 void rp1_marker_set(int high)
 {
     out32(rio + (high ? RP1_SET : RP1_CLR) + RIO_OUT, 1u << RP1_PIN_MARKER);
+}
+
+void rp1_led_set(int on)
+{
+    if (rio)
+        out32(rio + (on ? RP1_SET : RP1_CLR) + RIO_OUT, 1u << RP1_PIN_LED);
 }
 
 uint64_t rp1_cycles_per_sec(void)

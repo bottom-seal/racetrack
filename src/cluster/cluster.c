@@ -2,12 +2,17 @@
  * cluster: a simulated instrument-cluster display process with a sleep/wake cycle.
  * Each RT_CYCLE message runs one cycle: draw, tear the display down, sleep, wake on GPIO27.
  *
- *   cluster -m naive|fixed [-a gap1_us] [-b gap2_us]
+ *   cluster -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms]
  *
  * naive: a wake-interrupt thread draws a splash and signals only a sleeping main thread, so a wake
  *        during teardown is lost, or crashes the process when the display buffer is unmapped.
  * fixed: the kernel turns the wake interrupt into a pulse on the cluster's own channel; it stays
  *        queued until the main thread receives it, and only the main thread touches the display.
+ *
+ * The GPIO22 status LED is on while the cluster serves: switched on once it is connectable, off on
+ * exit or SIGTERM/SIGINT. After a crash it stays on; racetrack, which sees the crash, switches it off.
+ * -D demo_ms holds the startup that long before the LED goes on and the name is published, so a
+ * restart is visible on video (for slm, which restarts the cluster at once). Not for measurements.
  *
  * With RT_TRACE=1 in the environment it emits user trace events (src/common/rt_trace.h) for
  * tracelogger; tools/trace-one-shot.sh records one run.
@@ -18,6 +23,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -47,6 +53,7 @@ enum state { ACTIVE, SLEEPING };
 
 static enum mode mode;
 static unsigned gap1_us = 10, gap2_us = 10;
+static unsigned demo_ms;  /* -D: startup delay for the demo video, 0 = off */
 static name_attach_t *attach;
 static int chid = -1;  /* RT_CYCLE messages and, in fixed mode, wake pulses */
 
@@ -330,7 +337,7 @@ static void serve(void)
 
 static void usage(const char *prog)
 {
-    fprintf(stderr, "usage: %s -m naive|fixed [-a gap1_us] [-b gap2_us]\n", prog);
+    fprintf(stderr, "usage: %s -m naive|fixed [-a gap1_us] [-b gap2_us] [-D demo_ms]\n", prog);
     exit(2);
 }
 
@@ -338,11 +345,12 @@ static void parse_args(int argc, char **argv)
 {
     const char *mode_name = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "m:a:b:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:a:b:D:")) != -1) {
         switch (opt) {
         case 'm': mode_name = optarg; break;
         case 'a': gap1_us = (unsigned)strtoul(optarg, NULL, 0); break;
         case 'b': gap2_us = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'D': demo_ms = (unsigned)strtoul(optarg, NULL, 0); break;
         default: usage(argv[0]);
         }
     }
@@ -392,6 +400,46 @@ static void create_channel(void)
         die("ChannelCreate");
 }
 
+/* ---- status LED ---- */
+
+static void led_off(void)
+{
+    rp1_led_set(0);
+}
+
+/* Only async-signal-safe work: one register write, then die of the same signal so the exit status
+ * still says which signal it was. */
+static void led_off_on_signal(int sig)
+{
+    rp1_led_set(0);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* Switch the LED off on every exit this process lives through. A crash (SIGSEGV) leaves it on. */
+static void led_off_at_exit(void)
+{
+    atexit(led_off);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = led_off_on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+}
+
+/* -D: hold the startup so the LED stays visibly off across a restart. */
+static void demo_delay(void)
+{
+    if (demo_ms == 0)
+        return;
+    fprintf(stderr, "cluster: DEMO MODE: restart slowed by %u ms for visibility (not real restart time)\n",
+            demo_ms);
+    struct timespec ts = { .tv_sec = demo_ms / 1000u, .tv_nsec = (long)(demo_ms % 1000u) * 1000000L };
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+    }
+}
+
 /* Publish the name; racetrack (and slm's waitfor) can connect from here on. */
 static void attach_name(void)
 {
@@ -411,6 +459,7 @@ int main(int argc, char **argv)
         die("ThreadCtl");
     if (rp1_open() == -1)
         return 1;
+    led_off_at_exit();
     trace_setup();
     if (rp1_setup_pins() == -1)
         return 1;  /* rp1_setup_pins() said which gpio-rp1 command failed */
@@ -426,7 +475,9 @@ int main(int argc, char **argv)
     else
         fixed_start();
     rp1_wake_irq_enable();
-    attach_name();  /* last: a client that can connect gets a cluster that is ready */
+    demo_delay();
+    attach_name();  /* a client that can connect gets a cluster that is ready */
+    rp1_led_set(1);
 
     printf("cluster: %s mode, gap1 %u us, gap2 %u us, serving '%s'\n",
            mode == MODE_NAIVE ? "naive" : "fixed", gap1_us, gap2_us, RT_NAME);

@@ -11,6 +11,9 @@
  * By default racetrack spawns the cluster and respawns it after a crash. With -S slm owns it
  * (image/slm-racetrack.xml): racetrack only reconnects and reports how long the restart took.
  *
+ * The GPIO22 status LED is on while a cluster serves. A crashed cluster can't switch it off (the pin
+ * keeps its level), so racetrack does when a MsgSend fails, in both modes.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
@@ -33,6 +36,7 @@
 #include <unistd.h>
 
 #include "racetrack.h"
+#include "rp1.h"
 #include "rt_proto.h"
 
 #define MY_PRIO            15
@@ -329,14 +333,19 @@ static int cluster_connect(struct cluster *c, int timeout_ms)
     return -1;
 }
 
-/* Without -S: spawn a cluster and connect. With -S: wait for the one slm runs (or restarts). */
+/* Without -S: spawn a cluster and connect. With -S: wait for the one slm runs (or restarts).
+ * A connected cluster is serving, so the LED is switched on here too: with -S, slm can restart the
+ * cluster, and the cluster switch it on, before racetrack has switched it off for the crash. */
 static int cluster_start(struct cluster *c, const struct options *o)
 {
+    int rc;
     if (o->external)
-        return cluster_connect(c, CONNECT_SLM_MS);
-    if (cluster_spawn(c, o) == -1)
-        return -1;
-    return cluster_connect(c, CONNECT_MS);
+        rc = cluster_connect(c, CONNECT_SLM_MS + (int)o->demo_ms);
+    else
+        rc = cluster_spawn(c, o) == -1 ? -1 : cluster_connect(c, CONNECT_MS);
+    if (rc == 0)
+        rp1_led_set(1);
+    return rc;
 }
 
 static void cluster_reap(struct cluster *c)
@@ -353,6 +362,23 @@ static void cluster_reap(struct cluster *c)
         fprintf(progress, "cluster %d killed by signal %d (%s)\n", pid, WTERMSIG(status), strsignal(WTERMSIG(status)));
     else if (WIFEXITED(status))
         fprintf(progress, "cluster %d exited with status %d\n", pid, WEXITSTATUS(status));
+}
+
+static void demo_label(const struct options *o)
+{
+    if (o->demo_ms > 0)
+        fprintf(stderr, "racetrack: DEMO MODE: restart slowed by %u ms for visibility (not real restart time)%s\n",
+                o->demo_ms, o->external ? ", by the slm component's cluster -D" : "");
+}
+
+/* -D without -S: wait before the respawn so the LED stays visibly off. With -S the cluster waits. */
+static void demo_pause(const struct options *o)
+{
+    if (o->demo_ms == 0 || o->external)
+        return;
+    struct timespec ts = { .tv_sec = o->demo_ms / 1000u, .tv_nsec = (long)(o->demo_ms % 1000u) * 1000000L };
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR && !stop_requested) {
+    }
 }
 
 static void cluster_stop(struct cluster *c)
@@ -382,7 +408,9 @@ static int cluster_restart(struct cluster *c, const struct options *o, struct re
     if (c->pid > 0)
         kill(c->pid, SIGKILL);
     cluster_reap(c);
-    if (cluster_start(c, o) == -1)
+    demo_label(o);
+    demo_pause(o);
+    if (stop_requested || cluster_start(c, o) == -1)
         return -1;
     long long us = (long long)(now_us() - c->lost_us);
     fprintf(progress, "cluster %d replaced by %d after %lld us\n", old, c->server, us);
@@ -414,6 +442,8 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
     usleep(ARM_DELAY_US);
 
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
+    if (rc == -1 && errno != EINTR)
+        rp1_led_set(0);  /* the cluster is gone: first thing, before waiting for the injector */
     s->inj = inj_wait_shot(delay_ns);
     /* After a stop request a failed send or a missing injector reply says nothing about the race:
      * whatever the errno (EINTR, or ESRCH if the cluster got the signal too), drop the shot. */
@@ -515,10 +545,13 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s -m naive|fixed -i <tty> -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
-            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
-            "       %s -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
+            "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
+            "       %s -d -i <tty> [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
-            "      and -m only labels the CSV (slm's config picks the mode)\n", prog, prog);
+            "      and -m only labels the CSV (slm's config picks the mode)\n"
+            "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
+            "      the slm component waits (cluster-naive-demo), give the same value to label the output.\n"
+            "      Restart times then include it; shot results are unaffected\n", prog, prog);
     exit(2);
 }
 
@@ -527,7 +560,7 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSm:i:s:e:t:r:o:a:b:c:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSm:i:s:e:t:r:o:a:b:c:D:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
         case 'S': o->external = 1; break;
@@ -541,6 +574,7 @@ static void parse_args(int argc, char **argv, struct options *o)
         case 'a': o->gap1 = optarg; break;
         case 'b': o->gap2 = optarg; break;
         case 'c': o->cluster_path = optarg; break;
+        case 'D': o->demo_ms = (unsigned)strtoul(optarg, NULL, 0); break;
         default: usage(argv[0]);
         }
     }
@@ -589,6 +623,9 @@ int main(int argc, char **argv)
     progress = (o.daemon || o.csv_path) ? stdout : stderr;
     install_signal_handlers();
     set_priority();
+    if (ThreadCtl(_NTO_TCTL_IO, 0) == -1 || rp1_led_open() == -1)
+        fprintf(stderr, "racetrack: no status LED (cannot map RP1), continuing without it\n");
+    demo_label(&o);
 
     if (inj_open(o.tty) == -1 || inj_setup() == -1)
         return 1;
@@ -609,7 +646,8 @@ int main(int argc, char **argv)
         fclose(csv);
     print_counts(rc ? "stopped, total:" : "done, total:", &total);
     if (restarts.n > 0)
-        fprintf(progress, "restart (%s) %d: min %lld avg %lld max %lld us\n", o.external ? "slm" : "racetrack",
-                restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us);
+        fprintf(progress, "restart (%s) %d: min %lld avg %lld max %lld us%s\n", o.external ? "slm" : "racetrack",
+                restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us,
+                o.demo_ms > 0 ? " (DEMO MODE: includes the demo delay, not real restart time)" : "");
     return 0;
 }

@@ -327,9 +327,9 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
         return 0;
     }
     s->result = result_from_reply(reply.result);
-    if (reply.t_wake != 0 && reply.t_wake >= reply.t_marker && reply.cycles_per_sec != 0) {
+    if (reply.t_wake != 0 && reply.cycles_per_sec != 0) {  /* negative = wake before the marker */
         s->has_pi_delay = 1;
-        s->pi_delay_ns = (long long)((double)(reply.t_wake - reply.t_marker) * 1e9 / (double)reply.cycles_per_sec);
+        s->pi_delay_ns = (long long)((double)((int64_t)(reply.t_wake - reply.t_marker)) * 1e9 / (double)reply.cycles_per_sec);
     }
     return 0;
 }

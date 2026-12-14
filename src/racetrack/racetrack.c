@@ -42,6 +42,7 @@
 #define SHOT_REPLY_MS      500
 #define SETUP_REPLY_MS     300
 #define ARM_DELAY_US       2000      /* let the injector parse SHOT before the marker rises */
+#define INJ_STEP_NS        8         /* injector delay resolution (racetrack-injector 0.1, 125 MHz) */
 
 extern char **environ;
 
@@ -56,6 +57,9 @@ struct cluster {
 };
 
 volatile sig_atomic_t stop_requested;
+
+/* Progress and summary lines: stdout, or stderr when the CSV goes to stdout (set in main()). */
+static FILE *progress;
 
 static void on_signal(int sig)
 {
@@ -185,14 +189,21 @@ static int inj_expect(const char *prefix, char *line, size_t size, int timeout_m
     }
 }
 
-static void inj_configure(const char *cmd)
+/* Send one setting. The firmware answers a setting with its INFO line, which shows the new value as
+ * e.g. "edge=R" or "width_ns=1000", and an unknown command with "ERR ...". */
+static int inj_configure(const char *cmd, const char *expect)
 {
     char line[256];
-    inj_send("%s", cmd);
-    if (inj_read_line(line, sizeof line, SETUP_REPLY_MS) == 1)
-        printf("injector: %s -> %s\n", cmd, line);
-    else
-        printf("injector: %s -> (no reply)\n", cmd);
+    if (inj_send("%s", cmd) == -1 || inj_read_line(line, sizeof line, SETUP_REPLY_MS) != 1) {
+        fprintf(stderr, "racetrack: injector: %s -> (no reply)\n", cmd);
+        return -1;
+    }
+    if (strncmp(line, "INFO", 4) != 0 || strstr(line, expect) == NULL) {
+        fprintf(stderr, "racetrack: injector: %s -> '%s', expected an INFO line with %s\n", cmd, line, expect);
+        return -1;
+    }
+    fprintf(progress, "injector: %s -> %s\n", cmd, line);
+    return 0;
 }
 
 static int inj_setup(void)
@@ -203,27 +214,48 @@ static int inj_setup(void)
         fprintf(stderr, "racetrack: injector did not answer INFO\n");
         return -1;
     }
-    printf("injector: %s\n", line);
-    inj_configure("EDGE R");
-    inj_configure("POL L");
-    inj_configure("WIDTH 1000");
-    inj_configure("TIMEOUT 200");
+    fprintf(progress, "injector: %s\n", line);
+    if (inj_configure("EDGE R", " edge=R ") == -1 || inj_configure("POL L", " pol=L ") == -1 ||
+        inj_configure("WIDTH 1000", " width_ns=1000 ") == -1 || inj_configure("TIMEOUT 200", " timeout_ms=200 ") == -1)
+        return -1;
     return 0;
 }
 
-static enum inj_status inj_wait_shot(void)
+/* Throw away anything the injector sent before this shot (a late reply to an earlier one), so it
+ * can't be taken as this shot's reply. */
+static void inj_discard_input(void)
 {
-    char line[256], word[16];
-    if (inj_expect("SHOT ", line, sizeof line, SHOT_REPLY_MS) != 1)
-        return INJ_TIMEOUT;
-    if (sscanf(line, "SHOT %*s %*s %15s", word) == 1) {
+    inj_len = 0;
+    tcflush(inj_fd, TCIFLUSH);
+}
+
+/* Wait for "SHOT <i> <delay_ns> OK|MISS" for this shot. The firmware may round the delay to its
+ * step (step_ns in its INFO line), so an echo within one step counts as this shot's; a reply for
+ * another delay is a late one from an earlier shot and is skipped. */
+static enum inj_status inj_wait_shot(long long delay_ns)
+{
+    uint64_t deadline = now_ms() + SHOT_REPLY_MS;
+    for (;;) {
+        char line[256], word[16];
+        long long echoed;
+        uint64_t now = now_ms();
+        if (now >= deadline || inj_expect("SHOT ", line, sizeof line, (int)(deadline - now)) != 1)
+            return INJ_TIMEOUT;
+        if (sscanf(line, "SHOT %*s %lld %15s", &echoed, word) != 2) {
+            fprintf(stderr, "injector: unexpected '%s'\n", line);
+            return INJ_TIMEOUT;
+        }
+        if (llabs(echoed - delay_ns) >= INJ_STEP_NS) {
+            fprintf(stderr, "injector: ignored '%s' (late, this shot is %lld ns)\n", line, delay_ns);
+            continue;
+        }
         if (strcmp(word, "OK") == 0)
             return INJ_OK;
         if (strcmp(word, "MISS") == 0)
             return INJ_MISS;
+        fprintf(stderr, "injector: unexpected '%s'\n", line);
+        return INJ_TIMEOUT;
     }
-    fprintf(stderr, "injector: unexpected '%s'\n", line);
-    return INJ_TIMEOUT;
 }
 
 /* ---- cluster process ---- */
@@ -233,14 +265,23 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
     char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
                      "-a", (char *)o->gap1, "-b", (char *)o->gap2, NULL };
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
-     * and cluster_stop() relies on it. */
+     * and cluster_stop() relies on it.
+     * The child gets its own process group (pgroup 0 = its pid): in racetrack's group, a Ctrl-C at the
+     * terminal would kill it too, and the shot in flight would look like a crash. racetrack stops it. */
     posix_spawnattr_t attr;
     sigset_t none;
     sigemptyset(&none);
     posix_spawnattr_init(&attr);
     posix_spawnattr_setsigmask(&attr, &none);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
-    int rc = posix_spawn(&c->pid, o->cluster_path, NULL, &attr, argv, environ);
+    posix_spawnattr_setpgroup(&attr, 0);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETPGROUP);
+    /* When the CSV goes to stdout, the cluster's own messages go to stderr with ours. */
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (progress != stdout)
+        posix_spawn_file_actions_adddup2(&fa, STDERR_FILENO, STDOUT_FILENO);
+    int rc = posix_spawn(&c->pid, o->cluster_path, &fa, &attr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         fprintf(stderr, "racetrack: spawn %s: %s\n", o->cluster_path, strerror(rc));
@@ -267,7 +308,8 @@ static int cluster_connect(struct cluster *c, int timeout_ms)
         if (c->coid != -1) {
             pid_t server = server_pid(c->coid);
             if (server == -1 || server != c->server) {
-                c->server = server;
+                if (server != -1)  /* keep the last known pid for the stale-name check */
+                    c->server = server;
                 return 0;
             }
             name_close(c->coid);
@@ -308,9 +350,9 @@ static void cluster_reap(struct cluster *c)
     if (pid <= 0 || waitpid(pid, &status, 0) != pid)
         return;
     if (WIFSIGNALED(status))
-        printf("cluster %d killed by signal %d (%s)\n", pid, WTERMSIG(status), strsignal(WTERMSIG(status)));
+        fprintf(progress, "cluster %d killed by signal %d (%s)\n", pid, WTERMSIG(status), strsignal(WTERMSIG(status)));
     else if (WIFEXITED(status))
-        printf("cluster %d exited with status %d\n", pid, WEXITSTATUS(status));
+        fprintf(progress, "cluster %d exited with status %d\n", pid, WEXITSTATUS(status));
 }
 
 static void cluster_stop(struct cluster *c)
@@ -333,7 +375,7 @@ static void add_restart(struct restarts *r, long long us)
 }
 
 /* After a failed MsgSend: the cluster is dead (or hung), so make sure, collect it, start a new one
- * (with -S: wait for slm to start it). Records the time since the failure. */
+ * (with -S: wait for slm to start it). Records the time since the crashed shot ended (c->lost_us). */
 static int cluster_restart(struct cluster *c, const struct options *o, struct restarts *r)
 {
     pid_t old = c->server;
@@ -343,7 +385,7 @@ static int cluster_restart(struct cluster *c, const struct options *o, struct re
     if (cluster_start(c, o) == -1)
         return -1;
     long long us = (long long)(now_us() - c->lost_us);
-    printf("cluster %d replaced by %d after %lld us\n", old, c->server, us);
+    fprintf(progress, "cluster %d replaced by %d after %lld us\n", old, c->server, us);
     add_restart(r, us);
     return 0;
 }
@@ -366,18 +408,19 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
     rt_cycle_reply_t reply;
 
     memset(s, 0, sizeof *s);
+    inj_discard_input();
     inj_send("SHOT %lld", delay_ns);
     tcdrain(inj_fd);
     usleep(ARM_DELAY_US);
 
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
-    int send_errno = errno;
-    if (rc == -1)
-        c->lost_us = now_us();
-    s->inj = inj_wait_shot();
+    s->inj = inj_wait_shot(delay_ns);
+    /* After a stop request a failed send or a missing injector reply says nothing about the race:
+     * whatever the errno (EINTR, or ESRCH if the cluster got the signal too), drop the shot. */
+    if (stop_requested && (rc == -1 || s->inj == INJ_TIMEOUT))
+        return -1;
     if (rc == -1) {
-        if (send_errno == EINTR && stop_requested)
-            return -1;
+        c->lost_us = now_us();  /* restart time starts here, not counting the injector's reply */
         s->result = SHOT_CRASH;
         return 0;
     }
@@ -399,9 +442,9 @@ static void write_csv_row(FILE *csv, int shot_no, long long delay_ns, const char
 
 static void print_counts(const char *label, const struct counts *n)
 {
-    printf("%s OK %d LOST %d NOWAKE %d CRASH %d | injector MISS %d TIMEOUT %d\n", label,
-           n->result[SHOT_OK], n->result[SHOT_LOST], n->result[SHOT_NOWAKE], n->result[SHOT_CRASH],
-           n->inj[INJ_MISS], n->inj[INJ_TIMEOUT]);
+    fprintf(progress, "%s OK %d LOST %d NOWAKE %d CRASH %d | injector MISS %d TIMEOUT %d\n", label,
+            n->result[SHOT_OK], n->result[SHOT_LOST], n->result[SHOT_NOWAKE], n->result[SHOT_CRASH],
+            n->inj[INJ_MISS], n->inj[INJ_TIMEOUT]);
 }
 
 static void add_counts(struct counts *total, const struct counts *n)
@@ -433,7 +476,7 @@ static int sweep(struct cluster *c, const struct options *o, shot_fn on_shot, vo
         char label[64];
         snprintf(label, sizeof label, "delay %lld ns:", d);
         print_counts(label, &n);
-        fflush(stdout);
+        fflush(progress);
         add_counts(total, &n);
     }
     return stop || stop_requested;
@@ -543,6 +586,7 @@ int main(int argc, char **argv)
 {
     struct options o;
     parse_args(argc, argv, &o);
+    progress = (o.daemon || o.csv_path) ? stdout : stderr;
     install_signal_handlers();
     set_priority();
 
@@ -565,7 +609,7 @@ int main(int argc, char **argv)
         fclose(csv);
     print_counts(rc ? "stopped, total:" : "done, total:", &total);
     if (restarts.n > 0)
-        printf("restart (%s) %d: min %lld avg %lld max %lld us\n", o.external ? "slm" : "racetrack",
-               restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us);
+        fprintf(progress, "restart (%s) %d: min %lld avg %lld max %lld us\n", o.external ? "slm" : "racetrack",
+                restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us);
     return 0;
 }

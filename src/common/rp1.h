@@ -22,14 +22,26 @@ int rp1_open(void);
 /* Configure both pins with the BSP's gpio-rp1 tool; marker starts low. */
 int rp1_setup_pins(void);
 
+/* Set RP1_WAKE_IRQ to edge mode in the MIP and the GIC. Call before InterruptAttachEvent() on it,
+ * while the interrupt is still masked. Returns -1 (with a message) if the registers can't be mapped. */
+int rp1_wake_irq_route(void);
+
 /* Route GPIO27 falling edges to RP1_WAKE_IRQ and arm the MSI-X vector. */
 void rp1_wake_irq_enable(void);
 
 /* Clear the latched GPIO27 edge and re-arm the MSI-X vector (IACK). */
 void rp1_wake_ack(void);
 
-/* Drive the GPIO17 marker; a single register write. */
+/* Re-arm the MSI-X vector (IACK) only, leaving a GPIO27 edge latched: for an interrupt from another
+ * bank 0 pin. An edge GPIO27 latched in the meantime keeps the bank's line asserted, so it is
+ * delivered after the IACK instead of being cleared. */
+void rp1_irq_iack(void);
+
+/* Nonzero if GPIO27 has a latched falling edge (IRQ 160 is shared by all of GPIO bank 0).
+ * Stores the raw GPIO27 STATUS register in *status if status is not NULL. */
 int rp1_wake_edge_latched(uint32_t *status);
+
+/* Drive the GPIO17 marker; a single register write. */
 void rp1_marker_set(int high);
 
 uint64_t rp1_cycles_per_sec(void);

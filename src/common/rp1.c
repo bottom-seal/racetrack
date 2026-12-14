@@ -51,7 +51,10 @@
 #define MSIX_CFG_IACK_EN 0x8u
 
 /* msix-rp1 sets GIC edge mode only for the vectors it knows, not vector 0 (BSP msix-rp1/main.c
- * gic_set_msi_irq_edge, MIP_INT_CFGL_HOST). Without it, wakes that come close together are lost. */
+ * gic_set_msi_irq_edge, MIP_INT_CFGL_HOST). Without it, wakes that come close together are lost.
+ * GICD_ICFGR must only change while the interrupt is disabled (Arm GIC Architecture Specification,
+ * GICD_ICFGR: changing Int_config of an enabled interrupt is UNPREDICTABLE), so this runs before
+ * InterruptAttachEvent() unmasks it. */
 #define MIP_PA         0x1000130000UL
 #define MIP_CFGL_HOST  0x20u
 #define GICD_ICFGR_PA  (0x107fff9000UL + 0xc00u)
@@ -95,21 +98,28 @@ int rp1_setup_pins(void)
     return rc;
 }
 
-static void edge_route_vector0(void)
+int rp1_wake_irq_route(void)
 {
     uintptr_t mip = map_regs(MIP_PA, 0x100);
     uintptr_t icfgr = map_regs(GICD_ICFGR_PA, 64 * 4);
-    if (mip)
-        out32(mip + MIP_CFGL_HOST, in32(mip + MIP_CFGL_HOST) | 1u);
-    if (icfgr) {
-        uint32_t off = (GIC_WAKE_SPI / 16u) * 4u, bit = 0x2u << ((GIC_WAKE_SPI % 16u) * 2u);
-        out32(icfgr + off, in32(icfgr + off) | bit);
+    if (!mip || !icfgr) {
+        fprintf(stderr, "rp1: cannot map the MIP/GIC registers, wake edges would be lost\n");
+        if (mip)
+            munmap_device_memory((void *)mip, 0x100);
+        if (icfgr)
+            munmap_device_memory((void *)icfgr, 64 * 4);
+        return -1;
     }
+    out32(mip + MIP_CFGL_HOST, in32(mip + MIP_CFGL_HOST) | 1u);
+    uint32_t off = (GIC_WAKE_SPI / 16u) * 4u, bit = 0x2u << ((GIC_WAKE_SPI % 16u) * 2u);
+    out32(icfgr + off, in32(icfgr + off) | bit);
+    munmap_device_memory((void *)mip, 0x100);
+    munmap_device_memory((void *)icfgr, 64 * 4);
+    return 0;
 }
 
 void rp1_wake_irq_enable(void)
 {
-    edge_route_vector0();
     out32(gpio + RP1_CLR + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQEN_FALLING | CTRL_IRQEN_RISING);
     out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
     out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQEN_FALLING);
@@ -122,6 +132,11 @@ void rp1_wake_irq_enable(void)
 void rp1_wake_ack(void)
 {
     out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
+    rp1_irq_iack();
+}
+
+void rp1_irq_iack(void)
+{
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
 }
 

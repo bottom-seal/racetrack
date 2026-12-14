@@ -41,7 +41,8 @@ struct counts {
     int inj[INJ_STATUSES];
 };
 
-/* Time from a failed MsgSend to the reconnect to a new cluster, over all crashes of a sweep. */
+/* Time from the end of a crashed shot (failed MsgSend, injector reply collected) to the connect to a
+ * new cluster, which is ready by then; over all crashes of a sweep. */
 struct restarts {
     int n;
     long long min_us, max_us, sum_us;

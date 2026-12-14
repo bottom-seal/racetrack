@@ -92,3 +92,12 @@ Rule: wherever QNX has a built-in mechanism, Racetrack uses it instead of custom
 | Talking to the Pico | `devc-serusb` (USB serial driver from the SDP) added to the image. |
 | Evidence (if available on this image) | QNX kernel event tracing (instrumented kernel + `tracelogger`) to show the lost wakeup in the kernel's own timeline. Not checked yet. |
 | BSP configuration | `msix-rp1 -i 0,...` in `rpi5.build` (vector 0 = GPIO bank 0), as a config change, not code. |
+
+### QNX fact: a server runs at its client's priority
+
+QNX passes the sender's priority to the thread that receives a message (message-driven priority
+inheritance; QNX 8.0 System Architecture, "Priority inheritance and messages"). So the cluster's main thread,
+set to `SCHED_FIFO` 20, ran each `RT_CYCLE` at racetrack's priority 15, and any thread at 16 to 20
+(for example the USB serial driver) could preempt it inside the race window. The cluster's channel is
+therefore created with `_NTO_CHF_FIXED_PRIORITY` (`ChannelCreate()`), which keeps the receiver at its own
+priority, and handed to `name_attach()` through `dispatch_create_channel()`.

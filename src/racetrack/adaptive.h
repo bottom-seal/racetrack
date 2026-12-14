@@ -48,6 +48,12 @@ struct ad_edge {
     long long grid_step_ns;     /* spacing of the last band grid */
     int sharp;                  /* < 2 mixed grid points: the width is only an upper bound */
     int clipped;                /* the 90 % or 10 % level was not reached inside the grid */
+    /* ad_search_quick() only: */
+    long long onset_ns, onset_se_ns;   /* where the right class first reaches 20 % */
+    double plateau_p;           /* posterior mass of a plateau: a flat stretch >= 1 us between two steps */
+    int plateau;                /* plateau_p >= 0.2: p50 +- 2 se spans onset .. end of the plateau */
+    int plateau_pct;            /* right-class share on the plateau */
+    long long plateau_from_ns, plateau_to_ns;
 };
 
 struct ad_zone {

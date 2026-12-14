@@ -388,6 +388,13 @@ void ad_print_summary(FILE *f, const struct ad_params *p, const struct ad_result
                 e->p10_ns - e->p90_ns, e->p90_ns, e->p10_ns,
                 e->lo_ns, e->hi_ns, e->grid_step_ns, e->sharp ? ", sharper than the grid (width is an upper bound)" : "",
                 e->clipped ? ", band wider than the grid (width is a lower bound)" : "");
+        if (p->quick)
+            fprintf(f, "    onset (20 %% %s) at %lld +- %lld ns; plateau check: p = %.2f\n", name(p, e->right), e->onset_ns,
+                    e->onset_se_ns, e->plateau_p);
+        if (p->quick && e->plateau)
+            fprintf(f, "    PLATEAU: %s stays ~%d %% from ~%lld to ~%lld ns, so the 50 %% point is only known to lie in"
+                    " %lld .. %lld ns (the +- above is a quarter of that)\n", name(p, e->right), e->plateau_pct,
+                    e->plateau_from_ns, e->plateau_to_ns, e->p50_ns - 2 * e->se_ns, e->p50_ns + 2 * e->se_ns);
     }
     if (r->n_edges == 0)
         fprintf(f, "  none\n");

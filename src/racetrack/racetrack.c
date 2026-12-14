@@ -239,13 +239,16 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
     char *argv[] = { (char *)o->cluster_path, "-m", (char *)o->mode,
                      "-a", (char *)o->gap1, "-b", (char *)o->gap2, NULL };
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
-     * and cluster_stop() relies on it. */
+     * and cluster_stop() relies on it.
+     * The child gets its own process group (pgroup 0 = its pid): in racetrack's group, a Ctrl-C at the
+     * terminal would kill it too, and the shot in flight would look like a crash. racetrack stops it. */
     posix_spawnattr_t attr;
     sigset_t none;
     sigemptyset(&none);
     posix_spawnattr_init(&attr);
     posix_spawnattr_setsigmask(&attr, &none);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    posix_spawnattr_setpgroup(&attr, 0);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETPGROUP);
     int rc = posix_spawn(&c->pid, o->cluster_path, NULL, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
@@ -377,12 +380,13 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
     usleep(ARM_DELAY_US);
 
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
-    int send_errno = errno;
     s->inj = inj_wait_shot();
+    /* After a stop request a failed send or a missing injector reply says nothing about the race:
+     * whatever the errno (EINTR, or ESRCH if the cluster got the signal too), drop the shot. */
+    if (stop_requested && (rc == -1 || s->inj == INJ_TIMEOUT))
+        return -1;
     if (rc == -1) {
         c->lost_us = now_us();  /* restart time starts here, not counting the injector's reply */
-        if (send_errno == EINTR && stop_requested)
-            return -1;
         s->result = SHOT_CRASH;
         return 0;
     }

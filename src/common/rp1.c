@@ -1,0 +1,121 @@
+/*
+ * rp1.c: RP1 register access for the marker output and the wake interrupt.
+ * Raw registers are used only because the BSP has no edge-interrupt API for RP1 GPIOs
+ * (gpio-rp1 is a CLI); pin configuration itself goes through gpio-rp1.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "rp1.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/neutrino.h>
+#include <sys/syspage.h>
+#include <hw/inout.h>
+
+/* RP1 peripherals datasheet: io_bank0 at RP1 0x400d0000, sys_rio0 at 0x400e0000, PCIe/MSI-X config
+ * at 0x40108000. BCM2712 sees RP1's 0x40000000 window at CPU address 0x1f_00000000. */
+#define RP1_IO_BANK0_PA 0x1f000d0000UL
+#define RP1_SYS_RIO0_PA 0x1f000e0000UL
+#define RP1_MSIX_PA     0x1f00108000UL
+
+/* RP1 peripherals datasheet, atomic register access: +0x1000 XOR, +0x2000 SET, +0x3000 CLR. */
+#define RP1_SET 0x2000u
+#define RP1_CLR 0x3000u
+
+/* RP1 peripherals datasheet, io_bank0: GPIOn_STATUS at 8n, GPIOn_CTRL at 8n+4. */
+#define GPIO_CTRL(n) ((n) * 8u + 4u)
+/* GPIOn_CTRL IRQMASK_EDGE_LOW (bit 20) = falling edge, IRQMASK_EDGE_HIGH (bit 21) = rising edge,
+ * IRQRESET (bit 28) clears the latched edge (also Linux drivers/pinctrl/pinctrl-rp1.c). */
+#define CTRL_IRQEN_FALLING (1u << 20)
+#define CTRL_IRQEN_RISING  (1u << 21)
+#define CTRL_IRQRESET      (1u << 28)
+/* io_bank0 PCIE_INTE: per-pin enable of the interrupt line that goes to the PCIe MSI-X block
+ * (RP1 peripherals datasheet; Linux pinctrl-rp1.c uses the same offset). */
+#define BANK_PCIE_INTE 0x11cu
+
+/* sys_rio0: RIO_OUT at offset 0 drives the outputs of pins in RIO mode (RP1 peripherals datasheet). */
+#define RIO_OUT 0x0u
+
+/* MSI-X vector config registers: MSIX_CFG(v) at 0x08 + 4v, bit 0 ENABLE, bit 2 IACK, bit 3 IACK_EN
+ * (Linux drivers/mfd/rp1.c). BSP msix-rp1/main.c: MSI-X SET alias is +0x800. */
+#define MSIX_CFG0        0x08u
+#define MSIX_SET         0x800u
+#define MSIX_CFG_ENABLE  0x1u
+#define MSIX_CFG_IACK    0x4u
+#define MSIX_CFG_IACK_EN 0x8u
+
+static uintptr_t gpio, rio, msix;
+static uint64_t cycles_per_sec;
+
+static uintptr_t map_regs(uint64_t pa, size_t len)
+{
+    void *p = mmap_device_memory(NULL, len, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, pa);
+    if (p == MAP_FAILED) {
+        fprintf(stderr, "rp1: mmap_device_memory 0x%llx: %s\n", (unsigned long long)pa, strerror(errno));
+        return 0;
+    }
+    return (uintptr_t)p;
+}
+
+int rp1_open(void)
+{
+    cycles_per_sec = SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+    gpio = map_regs(RP1_IO_BANK0_PA, 0x4000);
+    rio = map_regs(RP1_SYS_RIO0_PA, 0x4000);
+    msix = map_regs(RP1_MSIX_PA, 0x1000);
+    return (gpio && rio && msix) ? 0 : -1;
+}
+
+static int run_tool(const char *cmd)
+{
+    int rc = system(cmd);
+    if (rc != 0)
+        fprintf(stderr, "rp1: '%s' failed (%d)\n", cmd, rc);
+    return rc == 0 ? 0 : -1;
+}
+
+int rp1_setup_pins(void)
+{
+    int rc = run_tool("gpio-rp1 set 27 ip pu");
+    if (run_tool("gpio-rp1 set 17 op pn dl") != 0)
+        rc = -1;
+    return rc;
+}
+
+void rp1_wake_irq_enable(void)
+{
+    out32(gpio + RP1_CLR + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQEN_FALLING | CTRL_IRQEN_RISING);
+    out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
+    out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQEN_FALLING);
+    out32(gpio + RP1_SET + BANK_PCIE_INTE, 1u << RP1_PIN_WAKE);
+    /* With IACK_EN the vector sends one MSI per assertion, then waits for IACK (same value as msix-rp1). */
+    out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_ENABLE | MSIX_CFG_IACK_EN);
+    out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
+}
+
+void rp1_wake_ack(void)
+{
+    out32(gpio + RP1_SET + GPIO_CTRL(RP1_PIN_WAKE), CTRL_IRQRESET);
+    out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
+}
+
+void rp1_marker_set(int high)
+{
+    out32(rio + (high ? RP1_SET : RP1_CLR) + RIO_OUT, 1u << RP1_PIN_MARKER);
+}
+
+uint64_t rp1_cycles_per_sec(void)
+{
+    return cycles_per_sec;
+}
+
+void rp1_spin_us(unsigned us)
+{
+    uint64_t end = ClockCycles() + (uint64_t)us * cycles_per_sec / 1000000u;
+    while (ClockCycles() < end) {
+    }
+}

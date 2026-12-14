@@ -2,17 +2,26 @@
 # SPDX-License-Identifier: MIT
 
 CC      = qcc
-CFLAGS  = -Vgcc_ntoaarch64le -O2 -Wall -Wextra -Isrc/common
+CFLAGS  = -Vgcc_ntoaarch64le -O2 -Wall -Wextra -Isrc/common -Isrc/libmarker
 LDFLAGS = -Vgcc_ntoaarch64le
+AR      = ntoaarch64-ar
 OUT     = build/aarch64le
 OBJ     = $(OUT)/obj
 
 COMMON_OBJS = $(OBJ)/common/rp1.o
-HEADERS     = $(wildcard src/*/*.h)
+HEADERS     = $(wildcard src/*/*.h src/libmarker/racetrack/*.h)
 # Every src/<name>/<name>.c becomes the program build/aarch64le/<name>.
 PROGRAMS    = $(foreach p,cluster racetrack pio_blink,$(if $(wildcard src/$(p)/$(p).c),$(OUT)/$(p)))
 
-all: $(PROGRAMS)
+# The marker library a target program links (racetrack/marker.h): its own code plus rp1.c.
+MARKER_LIB  = $(OUT)/libracetrack-marker.a
+MARKER_OBJS = $(OBJ)/libmarker/marker.o $(OBJ)/libmarker/marker_proto.o $(COMMON_OBJS)
+
+all: $(MARKER_LIB) $(PROGRAMS)
+
+$(MARKER_LIB): $(MARKER_OBJS)
+	rm -f $@
+	$(AR) rcs $@ $^
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(COMMON_OBJS)
 $(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(COMMON_OBJS) \
@@ -29,12 +38,17 @@ $(OBJ)/%.o: src/%.c $(HEADERS)
 
 # Host-side unit test of the adaptive search (plain gcc, no QNX): a simulated noisy race.
 HOSTCC = gcc
-test-host: build/host/adaptive_test
+test-host: build/host/adaptive_test build/host/marker_proto_test
 	build/host/adaptive_test
+	build/host/marker_proto_test
 
 build/host/adaptive_test: test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c src/racetrack/adaptive.h
 	@mkdir -p $(dir $@)
 	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -o $@ test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c -lm
+
+build/host/marker_proto_test: test/marker_proto_test.c src/libmarker/marker_proto.c src/libmarker/racetrack/marker_proto.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -Wall -Wextra -Isrc/libmarker -o $@ test/marker_proto_test.c src/libmarker/marker_proto.c
 
 clean:
 	rm -rf build

@@ -1,0 +1,75 @@
+/*
+ * racetrack/marker_proto.h: the message protocol between racetrack (client) and a target program
+ * (server) that uses the marker library. Plain C, no QNX headers, so the host test can check it.
+ *
+ * racetrack sends RT_CYCLE ("run one cycle") to the target's name_attach() service and gets an
+ * rt_cycle_reply_t back with the cycle's outcome. A target that dies during the cycle (the MsgSend
+ * fails) is RT_CRASH: racetrack decides that, a target never reports it.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef RACETRACK_MARKER_PROTO_H
+#define RACETRACK_MARKER_PROTO_H
+
+#include <stdint.h>
+
+/* The cluster's service name, racetrack's default target. A target's name is by convention
+ * "racetrack-" + its program name (racetrack -P derives it the same way). */
+#define RT_NAME           "racetrack-cluster"
+#define RT_NAME_PREFIX    "racetrack-"
+
+/* Message types start above _IO_MAX (0x1FF, sys/iomsg.h): a name_attach() channel also receives
+ * _IO_* messages such as _IO_CONNECT from name_open(). */
+#define RT_CYCLE 0x0400
+
+/* Outcome of one cycle. The value is the class index racetrack counts, prints by name (CSV result
+ * column) and separates in the adaptive search, so new outcomes are only appended. */
+enum rt_result {
+    RT_OK = 0,       /* the program handled the wake correctly */
+    RT_LOST = 1,     /* a wake arrived, but the program missed it (slept until the timeout, lost data) */
+    RT_NOWAKE = 2,   /* no wake interrupt at all during the cycle */
+    RT_CRASH = 3,    /* the process died in the cycle: set by racetrack, never sent by a target */
+    RT_CORRUPT = 4,  /* the wake was handled, but the data it produced is torn or inconsistent */
+    RT_RESULTS
+};
+
+/* Names in the order of enum rt_result. */
+extern const char *const rt_result_names[RT_RESULTS];
+
+/* The name of an outcome, "?" for a value outside enum rt_result. */
+const char *rt_result_name(int32_t result);
+
+/* The outcome with this name, or -1. */
+int rt_result_from_name(const char *name);
+
+typedef struct {
+    uint16_t type;      /* RT_CYCLE */
+    uint16_t subtype;   /* 0 */
+    uint32_t reserved;  /* 0 */
+} rt_hdr_t;
+
+/* Request: run one cycle. */
+typedef struct {
+    rt_hdr_t hdr;
+} rt_cycle_msg_t;
+
+/* Reply. Timestamps are ClockCycles() values; ns = cycles * 1e9 / cycles_per_sec. */
+typedef struct {
+    int32_t result;          /* enum rt_result */
+    uint32_t reserved;
+    uint64_t t_marker;       /* the marker went high (rt_mark()) */
+    uint64_t t_wake;         /* the program saw the wake interrupt, 0 if not */
+    uint64_t cycles_per_sec;
+} rt_cycle_reply_t;
+
+/* A request for one cycle. */
+rt_cycle_msg_t rt_cycle_request(void);
+
+/* Nonzero if msg (at least len bytes) is a valid RT_CYCLE request. */
+int rt_is_cycle_request(const void *msg, unsigned long len);
+
+/* The wake's time after the marker in ns (negative = before it). Returns 0 and leaves *ns alone if
+ * the reply has no wake time. */
+int rt_reply_wake_delay_ns(const rt_cycle_reply_t *reply, long long *ns);
+
+#endif

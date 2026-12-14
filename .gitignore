@@ -3,3 +3,4 @@ build/
 *.ifs
 *.bin
 results/raw/
+model/out/

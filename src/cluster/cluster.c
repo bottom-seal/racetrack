@@ -412,7 +412,8 @@ int main(int argc, char **argv)
     if (rp1_open() == -1)
         return 1;
     trace_setup();
-    rp1_setup_pins();
+    if (rp1_setup_pins() == -1)
+        return 1;  /* rp1_setup_pins() said which gpio-rp1 command failed */
 
     display_map();
     display_draw();

@@ -185,14 +185,21 @@ static int inj_expect(const char *prefix, char *line, size_t size, int timeout_m
     }
 }
 
-static void inj_configure(const char *cmd)
+/* Send one setting. The firmware answers a setting with its INFO line, which shows the new value as
+ * e.g. "edge=R" or "width_ns=1000", and an unknown command with "ERR ...". */
+static int inj_configure(const char *cmd, const char *expect)
 {
     char line[256];
-    inj_send("%s", cmd);
-    if (inj_read_line(line, sizeof line, SETUP_REPLY_MS) == 1)
-        printf("injector: %s -> %s\n", cmd, line);
-    else
-        printf("injector: %s -> (no reply)\n", cmd);
+    if (inj_send("%s", cmd) == -1 || inj_read_line(line, sizeof line, SETUP_REPLY_MS) != 1) {
+        fprintf(stderr, "racetrack: injector: %s -> (no reply)\n", cmd);
+        return -1;
+    }
+    if (strncmp(line, "INFO", 4) != 0 || strstr(line, expect) == NULL) {
+        fprintf(stderr, "racetrack: injector: %s -> '%s', expected an INFO line with %s\n", cmd, line, expect);
+        return -1;
+    }
+    printf("injector: %s -> %s\n", cmd, line);
+    return 0;
 }
 
 static int inj_setup(void)
@@ -204,10 +211,9 @@ static int inj_setup(void)
         return -1;
     }
     printf("injector: %s\n", line);
-    inj_configure("EDGE R");
-    inj_configure("POL L");
-    inj_configure("WIDTH 1000");
-    inj_configure("TIMEOUT 200");
+    if (inj_configure("EDGE R", " edge=R ") == -1 || inj_configure("POL L", " pol=L ") == -1 ||
+        inj_configure("WIDTH 1000", " width_ns=1000 ") == -1 || inj_configure("TIMEOUT 200", " timeout_ms=200 ") == -1)
+        return -1;
     return 0;
 }
 

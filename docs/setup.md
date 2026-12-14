@@ -1,0 +1,180 @@
+# Set up and run Racetrack
+
+DRAFT for owner review.
+
+This guide builds the Racetrack boot image, wires the injector to a Raspberry Pi 5, and runs a race-window sweep on QNX 8.0.
+For the design, see [docs/design.md](design.md).
+For measured results, see [results/summary.md](../results/summary.md).
+
+## What you need
+
+Hardware:
+
+- A Raspberry Pi 5. The project used the 8 GB model.
+- A microSD card.
+- Two Raspberry Pi Debug Probes:
+  - The **console probe** connects the UART on the Pi 5 3-pin debug connector to a USB port on your PC.
+  - The **injector probe** runs the `racetrack-injector` firmware.
+- Three jumper wires.
+
+Software, on a Linux or WSL2 host:
+
+- QNX SDP 8.0, installed in `~/qnx800`.
+- The Raspberry Pi 5 BSP 738, built as its own instructions describe. The image build reuses its `images` and `install` directories.
+- Python 3, to regenerate the results.
+- Java 11 or later and `tla2tools.jar`, to check the model. These are optional.
+
+## Flash the injector firmware
+
+The firmware is not in this repo.
+TODO(check): firmware source and location of the `.uf2` file.
+
+1. Hold **BOOTSEL** on the injector probe and connect it to your PC over USB.
+2. Copy the `.uf2` file to the drive that appears.
+
+## Wire the injector to the Pi
+
+Use the cable on the injector probe's **U** port:
+
+| Wire | Probe pin | Pi 5 header pin | Pi signal |
+|---|---|---|---|
+| Orange | TX, GP4 | 13 | GPIO27, wake into the Pi |
+| Yellow | RX, GP5 | 11 | GPIO17, marker out of the Pi |
+| Black | GND | 9 | GND |
+
+Then make these connections:
+
+1. Connect the injector probe's USB cable to any USB port on the Pi 5. QNX shows it as `/dev/serusb1` through `devc-serusb`.
+2. Leave the console probe connected to your PC. The console runs at 115200 baud.
+
+Why it is wired this way:
+
+- Each direction has its own pin, so the marker and the wake pulse never share a wire.
+- The wake line is active-low with a pull-up. A loose wire reads as "no wake", not as a false wake.
+- The ground wire gives both boards the same reference level.
+- The injector is connected to the Pi, so the whole experiment runs on QNX and needs no PC during a sweep.
+
+## Build the image
+
+1. Clone the repo, then enable the commit hooks once per clone:
+
+	```sh
+	tools/setup-dev.sh
+	```
+
+2. Load the SDP environment. In WSL, also unset `NAME`, because the BSP makefiles use that variable for their own purpose:
+
+	```sh
+	source ~/qnx800/qnxsdp-env.sh
+	unset NAME
+	```
+
+3. Build the programs and the image. `BSP_ROOT` defaults to `$HOME/bsp-rpi5-738`. Pass it if your BSP is elsewhere:
+
+	```sh
+	make
+	make -C image BSP_ROOT=/path/to/bsp-rpi5-738
+	```
+
+The image is `build/ifs-racetrack.bin`.
+
+## Prepare the SD card
+
+1. Back up `config.txt` on the boot partition.
+2. Copy `build/ifs-racetrack.bin` to the boot partition.
+3. Set these two lines in `config.txt`. The image is linked for address `0x80000`, so the second line is required:
+
+	```
+	kernel=ifs-racetrack.bin
+	kernel_address=0x80000
+	```
+
+4. Optional: to join WiFi, put a `wpa_supplicant.conf` on the boot partition. The image mounts that partition at `/var/boot` and starts WiFi only when the file exists.
+
+TODO(check): how the SD card's boot partition was first prepared (BSP image, or Raspberry Pi firmware files copied by hand).
+
+## Check the wiring
+
+Boot the Pi and log in on the console. Run both checks:
+
+1. Marker out of the Pi. On the injector's serial port, send `COUNT 5000`. On the Pi, toggle GPIO17:
+
+	```sh
+	gpio-rp1 set 17 op dh
+	gpio-rp1 set 17 op dl
+	```
+
+	The injector counts the edges.
+
+2. Wake into the Pi. Send `PULSE` to the injector. The Pi sees a falling edge on GPIO27.
+
+TODO(check): which tool the injector commands are sent from for this check (a PC terminal on the probe's USB port, or the Pi on `/dev/serusb1`), and how the GPIO27 edge is observed on the Pi.
+
+If only the second check works, swap the orange and yellow wires.
+
+## Run a sweep
+
+Racetrack and the cluster are in the image as `/usr/bin/racetrack` and `/usr/bin/cluster`.
+
+Run one sweep and write a CSV:
+
+```sh
+racetrack -m naive -i /dev/serusb1 -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats> -o out.csv
+```
+
+Use `-m fixed` for the fixed version.
+
+TODO(check): how to copy `out.csv` off the Pi (for example, `scp` over WiFi or Ethernet).
+
+### Run it as a resource manager
+
+```sh
+racetrack -d -i /dev/serusb1 &
+echo "sweep 0 30000 1000 10" > /dev/racetrack
+cat /dev/racetrack
+```
+
+### Let slm restart the cluster
+
+`slm` owns the cluster and restarts it after a crash. `racetrack -S` connects to that cluster:
+
+```sh
+slm -V -R 600/min -s cluster-naive /etc/slm-racetrack.xml &
+racetrack -S -m naive -i /dev/serusb1 -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats> -o out.csv
+```
+
+To switch to the fixed version:
+
+```sh
+slmctl "stop cluster-naive" "start cluster-fixed"
+```
+
+### Record a kernel trace
+
+1. Stop `slm` and any running `cluster` or `racetrack`.
+2. Copy `tools/trace-one-shot.sh` to the Pi.
+3. Run it as root. The script expects the programs in `/tmp` by default. Point it at the image copies:
+
+	```sh
+	RACETRACK=/usr/bin/racetrack CLUSTER=/usr/bin/cluster ./trace-one-shot.sh naive 15000
+	```
+
+The script writes `rt-trace-naive-15000.txt`, a `.csv`, and `rt.kev` to `/tmp`. The `.kev` file opens in the Momentics System Profiler.
+
+## Regenerate the results
+
+Put the sweep CSVs in `results/`, then run:
+
+```sh
+python3 tools/make-results.py
+```
+
+The script rewrites `results/summary.md` and `results/crash-map.svg`. Never edit these files by hand.
+
+## Check the model
+
+```sh
+JAVA=/path/to/java TLA2TOOLS=/path/to/tla2tools.jar model/run.sh
+```
+
+The naive model breaks `NoCrash` and `NoLostWake`. The fixed model passes. See [docs/model.md](model.md).

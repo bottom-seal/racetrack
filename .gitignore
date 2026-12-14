@@ -2,5 +2,6 @@ build/
 *.o
 *.ifs
 *.bin
+# results/*.csv and .meta are committed as evidence; raw/ is for bulky dumps (traces)
 results/raw/
 model/out/

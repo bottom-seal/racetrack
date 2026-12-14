@@ -1,0 +1,9 @@
+#!/bin/sh
+# Enforces the commit style: short title, blank line, an "In short:" line.
+msg="$1"
+title=$(sed -n '1p' "$msg")
+case "$title" in Merge*) exit 0 ;; esac
+len=$(printf '%s' "$title" | wc -c)
+if [ "$len" -gt 72 ]; then echo "commit-msg: title is $len chars, keep it under 72" >&2; exit 1; fi
+if [ -n "$(sed -n '2p' "$msg")" ]; then echo "commit-msg: line 2 must be blank" >&2; exit 1; fi
+if ! grep -q '^In short: ' "$msg"; then echo "commit-msg: add a plain-language 'In short: ...' line" >&2; exit 1; fi

@@ -22,8 +22,9 @@
  * With -d it serves /dev/racetrack instead (device.c): write commands, read the status.
  * By default racetrack spawns the cluster and respawns it after a crash. With -S slm owns it
  * (image/slm-racetrack.xml): racetrack only reconnects and reports how long the restart took.
- * With -H (experiment, hot standby) a second instance waits fully started and takes over after a
- * crash; the next one is spawned in the background (see "-H: hot standby" below).
+ * With -HH / -H (hot standby, opt-in, off by default) a second instance waits fully started and
+ * takes over after a crash; -HH waits for the next standby before the next shot, -H spawns it while
+ * the shots go on (see "-H: hot standby" below).
  *
  * The GPIO22 status LED is on while a cluster serves. A crashed cluster can't switch it off (the pin
  * keeps its level), so racetrack does when a MsgSend fails, in both modes.
@@ -175,9 +176,8 @@ static double scycles_to_us(int64_t c)
 
 static void rb_print(FILE *f)
 {
-    if (rb.restarts == 0)
-        return;
-    fprintf(f, "restart breakdown, %ld restarts (avg us, min, max):\n", rb.restarts);
+    if (rb.restarts > 0)
+        fprintf(f, "restart breakdown, %ld restarts (avg us, min, max):\n", rb.restarts);
     if (rb.n > 0)
         for (int i = 0; i < RB_STEPS; i++)
             fprintf(f, "  %-64s %8.1f %8.1f %8.1f\n", rb_names[i], scycles_to_us(rb.sum[i] / rb.n),
@@ -185,8 +185,9 @@ static void rb_print(FILE *f)
     if (rb.n_plain > 0)
         fprintf(f, "  %ld restarts without the target's stages: spawned -> connected avg %.1f us\n", rb.n_plain,
                 scycles_to_us(rb.plain_sum / rb.n_plain));
-    fprintf(f, "  name_open tries per connect %.2f; gpio-rp1 runs per start %.2f; -F skipped them in %ld\n",
-            (double)rb.tries / rb.restarts, rb.n ? (double)rb.tools / rb.n : 0.0, rb.fast);
+    if (rb.restarts > 0)
+        fprintf(f, "  name_open tries per connect %.2f; gpio-rp1 runs per start %.2f; -F skipped them in %ld\n",
+                (double)rb.tries / rb.restarts, rb.n ? (double)rb.tools / rb.n : 0.0, rb.fast);
     if (rb.fail_n)
         fprintf(f, "crash detection: MsgSend failed with ESRCH %ld, EBADF %ld, other %ld; the child had already "
                 "exited (waitid WNOWAIT) at %ld of %ld\n", rb.fail_errno[0], rb.fail_errno[1], rb.fail_errno[2],
@@ -752,8 +753,17 @@ static void add_restart(struct restarts *r, long long us)
  * between InterruptWait() and InterruptUnmask(); _NTO_INTR_FLAGS_TRK_MSK unmasks at detach), then
  * RT_ACTIVATE to the standby over the connection opened beforehand. Its reply says the wake
  * interrupt is attached, so the next RT_CYCLE goes to a cluster as ready as a freshly started one.
- * Only then a helper thread (below racetrack's priority) spawns the next standby, in the background.
- * Unique names mean no instance ever waits for the name of a dying one. */
+ * Only then a helper thread (below racetrack's priority) spawns the next standby. -H lets the shots
+ * go on meanwhile (fastest, but the spawn on another core moves the CRASH->OK border ~2-3 us later,
+ * results/hot-standby E3); -HH, the safe mode, waits for it before the next shot (borders as cold).
+ * Unique names mean no instance ever waits for the name of a dying one.
+ *
+ * With the other switches: -F nocore and pincheck apply to every spawn here (spawn_process()); a
+ * standby skips the pin setup anyway and activation drives the marker low. A failover is not a
+ * restart for the breakdown (rb): it has its own parts in hot_print(); a cold start that replaces a
+ * failed failover is counted there too. With -Q overlap the failover runs in the restarter thread,
+ * like a restart: that thread is the only one touching the cluster until the next hunt_shot() waits
+ * for it, the standby state is under hot.lock, and -HH's wait is part of the restart it waits for. */
 
 #define HELPER_PRIO      10
 #define STANDBY_POLL_US  250   /* the helper's name_open() retry: also the resolution of the respawn time */
@@ -973,9 +983,10 @@ static void print_stat(FILE *f, const char *label, const struct restarts *r)
                 r->sum_us / r->n, r->max_us);
 }
 
-static void hot_print(FILE *f)
+static void hot_print(FILE *f, const struct options *o)
 {
-    fprintf(f, "hot standby: failovers %d, standby not ready in time %d, cold starts %d, standbys failed %d\n",
+    fprintf(f, "hot standby (%s): failovers %d, standby not ready in time %d, cold starts %d, standbys failed %d\n",
+            o->hot >= 2 ? "-HH, safe: next standby waited for" : "-H, background spawn: shifts the race",
             hot.activate.n, hot.not_ready, hot.cold, hot.failed);
     print_stat(f, "reap", &hot.reap);
     print_stat(f, "activate", &hot.activate);
@@ -1042,8 +1053,8 @@ static int cluster_failover(struct cluster *c, const struct options *o, struct r
             c->pid, us);
     add_restart(r, us);
     if (o->hot >= 2) {
-        /* -HH (diagnostic): wait for the next standby before the next shot, so no spawn overlaps a
-         * shot. Not part of the failover time above. Tells whether the background spawn moves the race. */
+        /* -HH (safe): wait for the next standby before the next shot, so no spawn overlaps a shot (the
+         * background spawn of -H moves the CRASH->OK border). Not part of the failover time above. */
         pthread_mutex_lock(&hot.lock);
         (void)hot_wait_ready(CONNECT_MS);
         pthread_mutex_unlock(&hot.lock);
@@ -1397,13 +1408,13 @@ int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts
     if (!o->daemon) {
         tb_print(progress, wall);
         if (o->hot)
-            hot_print(progress);
+            hot_print(progress, o);
         if (o->adaptive && o->summary_path) {
             FILE *f = fopen(o->summary_path, "a");
             if (f) {
                 tb_print(f, wall);
                 if (o->hot)
-                    hot_print(f);
+                    hot_print(f, o);
                 fclose(f);
             }
         }
@@ -1458,9 +1469,12 @@ static void usage(const char *prog)
             "      after this long instead of 20 ms; does not change the race (the wake comes within ~35 us).\n"
             "      At least the last delay + 50 us (e.g. -W 100 for sweeps to 50 us); up to 2000 the\n"
             "      cluster polls for the wake instead of sleeping to the next 1 ms tick\n"
-            "  -H  hot standby: keep a second, started instance waiting (no wake interrupt yet) and switch\n"
-            "      to it after a crash, then spawn the next one in the background; prints failover and\n"
-            "      respawn times. Not with -S, -d or -D; a -P target must use this marker library\n"
+            "  -HH hot standby, safe mode (recommended): keep a second, started instance waiting (no wake\n"
+            "      interrupt yet), switch to it after a crash (failover ~0.2 ms instead of a restart), and\n"
+            "      wait for the next standby before the next shot; borders as without it\n"
+            "  -H  hot standby, background: as -HH, but the next standby is spawned while the shots go on;\n"
+            "      fastest, but SHIFTS THE RACE (CRASH->OK border ~2-3 us later on the Pi). Off by default,\n"
+            "      not in --fast, not with -S, -d or -D; a -P target must use this marker library\n"
             "  -F  harness fast path for restarts, NOT the restart as originally measured: the target's\n"
             "      marker library skips gpio-rp1 when the pins are already set up (pincheck), racetrack\n"
             "      polls name_open() every 50 us instead of sleeping 1, 2, 4 .. ms (poll), and the target\n"
@@ -1507,7 +1521,7 @@ void write_run_header(FILE *f, const struct options *o)
     char opts[256];
     fprintf(f, "# racetrack %s %s\n", RT_VERSION, o->cmdline ? o->cmdline : "");
     fprintf(f, "# %s\n", opt_describe(opts, sizeof opts, o->opt_mask, o->quick, o->pio_direct, o->wake_timeout,
-                                      o->wake_auto));
+                                      o->wake_auto, o->hot));
 }
 
 /* argv joined by spaces (an argument with a space in quotes), for write_run_header(). */
@@ -1642,8 +1656,10 @@ static void parse_args(int argc, char **argv, struct options *o)
         usage(argv[0]);
     if (o->quick && !o->adaptive)
         usage(argv[0]);
-    if (o->hot && (o->external || o->daemon || o->demo_ms))
-        usage(argv[0]);  /* -H spawns its own instances, for sweeps from the command line */
+    if (o->hot && (o->external || o->daemon || o->demo_ms)) {  /* -H spawns its own instances, for sweeps */
+        fprintf(stderr, "racetrack: -H/-HH (hot standby) does not go with -S, -d or -D\n");
+        exit(2);
+    }
     if (o->adaptive) {  /* defaults for the coarse step, shots per probe (-Q: per edge), resolution */
         if (o->step_ns == 0)
             o->step_ns = o->quick ? 3000 : 2000;

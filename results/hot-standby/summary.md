@@ -1,4 +1,6 @@
-# Hot standby (`racetrack -H`): experiment record, never merged
+# Hot standby (`racetrack -H`): experiment record
+
+- **Later:** merged as an opt-in switch, off by default (feature/hot-standby): `-HH` is the safe mode, `-H` the background one; `docs/design.md`, "Optimizations and their side effects". The record below is as it was run.
 
 - **Branch:** `experiment/hot-standby` (worktree `~/racetrack-hot`), on main 28926a1.
 - **Commits:** cf23814 (library: standby instances wait for RT_ACTIVATE), c6922d9 (racetrack -H), 8406be6 (marker fix, below).

@@ -2,8 +2,9 @@
  * opts.h: racetrack's optimizations with a side effect, each switchable. The defaults are faithful:
  * without an option racetrack runs as the un-optimized original. -F turns on the three restart
  * items, -O name,... turns on single ones, --fast is the preset (-X, -F, -O threads,overlap, -W auto)
- * and -Z name,... turns single ones off again after all of these. Pure C, no QNX: test/opts_test.c
- * checks it on the host.
+ * and -Z name,... turns single ones off again after all of these. Hot standby (-H, -HH) is a separate
+ * choice like -X and -W: not nameable in -O/-Z and never part of --fast, only recorded in the header
+ * line. Pure C, no QNX: test/opts_test.c checks it on the host.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -38,11 +39,16 @@ unsigned opt_resolve(int fast, int preset, unsigned on, unsigned off);
 int opt_active(unsigned mask, int quick, enum rt_opt k);
 
 /* The line recorded in every result file, e.g.
- * "optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads | off: none"
- * pio_direct: -X given; wake_us: -W, NULL = the cluster's default (20 ms); wake_auto: --fast set it.
+ * "optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads hot-standby(safe) | off: none"
+ * pio_direct: -X given; wake_us: -W, NULL = the cluster's default (20 ms); wake_auto: --fast set it;
+ * hot: 0 off, 1 -H (next standby spawned in the background), 2 or more -HH (safe: waited for).
  * An item asked for that does not apply (overlap without -Q) is listed off with the reason. */
 char *opt_describe(char *buf, size_t size, unsigned mask, int quick, int pio_direct, const char *wake_us,
-                   int wake_auto);
+                   int wake_auto, int hot);
+
+/* The header's name for hot standby: "hot-standby(background)" (-H), "hot-standby(safe)" (-HH), or
+ * "hot-standby" when off (hot 0). */
+const char *opt_hot_name(int hot);
 
 /* --fast without -W: the last delay + 50 us, rounded up to 100 us. */
 long long opt_auto_wake_us(long long stop_ns);

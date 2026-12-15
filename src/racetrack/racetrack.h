@@ -41,7 +41,7 @@ struct options {
     int repeats;
     int daemon;
     int external;  /* -S: slm runs the cluster; only connect and reconnect */
-    int hot;       /* -H: keep a started standby instance and switch to it after a crash */
+    int hot;       /* hot standby after a crash: 0 off, 1 -H (background spawn), 2+ -HH (safe) */
     int pio;       /* -I pio: PIO injector, wake on GPIO23 */
     int selftest;  /* -T: only run the PIO injector's self-test */
     int calibrate; /* -K: only fire this many shots per delay for the logic analyzer */

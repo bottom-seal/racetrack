@@ -101,11 +101,13 @@ The defaults are faithful: with no option below, racetrack runs as the un-optimi
 speed-up is opt-in and switchable: `-X`, `-W`, `-F`, `-Q` and `-c` as before; `-O name,...` turns single
 items on; `--fast` is the preset (`-X` with `-I pio`, `-F`, `-O threads,overlap`, and `-W` = last delay
 + 50 us rounded up to 100 us unless `-W` is given; not with `-S`); `-Z name,...` turns items off again
-after all of these. `-Q` is not in the preset: it trades precision for speed. Every result file (the CSV
+after all of these. `-Q` is not in the preset: it trades precision for speed. Hot standby (`-HH`, `-H`)
+is a separate choice, like `-X` and `-W`: not an `-O`/`-Z` name and never part of `--fast`; the header
+lists it as `hot-standby(safe)` (`-HH`) or `hot-standby(background)` (`-H`), else under off. Every result file (the CSV
 and the `-J` summary) and the console start with two lines that record the switches:
 
     # racetrack <git describe> <full argv>
-    # optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads | off: none
+    # optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads | off: hot-standby
 
 The tools in `tools/` skip lines starting with `#` (checked by `tools/csv-header-test.sh`).
 
@@ -122,6 +124,7 @@ Pi numbers from `results/speed2/summary.md` and the runs after it.
 | `overlap` (`-Q`) | off | hides ~8-10 ms of search per quick search | the model learns a crash's cost one shot later; CPU busy during restarts | `-O overlap`, `--fast`; `-Z overlap` |
 | `threads` (`-Q`) | off | model 35 -> 26 ms | a second core spins up to 50 us per hand-off; restarts +20-40 us on average. Results identical to one thread (host test, 200 seeded searches) | `-O threads`, `--fast`; `-Z threads` |
 | cluster-static | off | restart 0.8 -> 0.42 ms | a different binary from the normal build (287 KB) | `-c /usr/bin/cluster-static` |
+| hot standby | off | after a crash a failover of 0.14-0.22 ms instead of a restart (~0.8 ms with `-F`, ~9.9 ms without) | `-HH` (safe, recommended): none measured on the borders, the next standby is waited for before the next shot (failover avg ~217 us). `-H` (background): the next standby's spawn overlaps the shots and moves the CRASH->OK border ~2-3 us later (failover avg ~140 us). Both keep a second process (and its RP1 mapping) running; a `-P` target needs this marker library (`results/hot-standby`) | `-HH`, `-H`; not in `--fast`, not with `-S`, `-d`, `-D` |
 
 ## Plan and fallback
 
@@ -253,7 +256,11 @@ the rest of the publish and nothing at 21-29 can stretch it. Every delay is OK. 
 QNX fix from the cluster's (interrupt as a queued pulse): there the event must not be lost, here
 the data must not be shared unprotected.
 
-## Experiment: hot standby (`racetrack -H`, branch experiment/hot-standby, not merged)
+## Hot standby (`racetrack -HH` / `-H`, opt-in, off by default)
+
+Started as an experiment (`results/hot-standby/summary.md`), merged as a switch: `-HH` is the safe
+mode (waits for the next standby before the next shot), `-H` the faster one that shifts the race (see
+the table above).
 
 Question: how much of the ~10 ms between a crash and the next served cycle is process start and
 setup, and how much is left if a second cluster is already started? A naive crash costs: crash
@@ -288,8 +295,19 @@ With `-H` racetrack keeps a standby instance beside the active one:
 - **Fallbacks:** no standby ready yet: wait for it (counted as "not ready in time"); none comes up or
   the activation fails: a cold start under the next name (counted).
 
+- **`-HH` vs `-H`:** after a failover `-HH` waits until the helper has the next standby ready before
+  the next shot; `-H` goes on at once, and the spawn on another core slows the cluster's teardown
+  enough to move the CRASH->OK border ~2-3 us later (E3).
+- **With the other switches:** `-F` nocore and pincheck apply to every spawn, standbys included
+  (one spawn at a time, so the process-wide RLIMIT_CORE switch is never raced); a standby skips the
+  pin setup anyway, and activation drives the marker low (the crashed instance left it high). A
+  failover is not part of the restart breakdown; its parts are in the `hot standby` block. With
+  `-Q` `overlap` the failover runs in the restarter thread like a restart: only that thread touches
+  the cluster until the next shot waits for it, the standby state is under a lock, and `-HH`'s wait is
+  part of what the next shot waits for.
+
 Output: the usual `restart (hot standby) n: min avg max` line (crash seen -> standby armed, the same
 end point as a cold restart's "connected"), and a `hot standby:` block with failovers, not-ready
 count, cold starts, the reap and activate parts, and the background respawn time; all also in `-J`.
-A `-P` target needs the library from this branch and must not wait for its `SIGEV_INTR` thread's
+A `-P` target needs this marker library and must not wait for its `SIGEV_INTR` thread's
 attach before `rt_service_attach()` while `rt_is_standby()` (the cluster and sensorlog do so).

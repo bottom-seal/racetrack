@@ -13,7 +13,7 @@
 <text x="64" y="139.0" text-anchor="end" fill="#444">5</text>
 <line x1="70" y1="60.0" x2="863" y2="60.0" stroke="#e0e0e0"/>
 <text x="64" y="64.0" text-anchor="end" fill="#444">10</text>
-<text x="76" y="62" font-weight="bold" fill="#222">naive</text>
+<text x="76" y="62" font-weight="bold" fill="#222">naive (the bug)</text>
 <rect x="71.3" y="60.0" width="10.4" height="150.0" fill="#d9822b"><title>naive 0 µs: LOST 10</title></rect>
 <rect x="84.3" y="60.0" width="10.4" height="150.0" fill="#d9822b"><title>naive 1 µs: LOST 10</title></rect>
 <rect x="97.3" y="60.0" width="10.4" height="150.0" fill="#d9822b"><title>naive 2 µs: LOST 10</title></rect>
@@ -90,7 +90,7 @@
 <text x="64" y="329.0" text-anchor="end" fill="#444">5</text>
 <line x1="70" y1="250.0" x2="863" y2="250.0" stroke="#e0e0e0"/>
 <text x="64" y="254.0" text-anchor="end" fill="#444">10</text>
-<text x="76" y="252" font-weight="bold" fill="#222">fixed</text>
+<text x="76" y="252" font-weight="bold" fill="#222">fixed (control)</text>
 <rect x="71.3" y="250.0" width="10.4" height="150.0" fill="#3a8f5c"><title>fixed 0 µs: OK 10</title></rect>
 <rect x="84.3" y="250.0" width="10.4" height="150.0" fill="#3a8f5c"><title>fixed 1 µs: OK 10</title></rect>
 <rect x="97.3" y="250.0" width="10.4" height="150.0" fill="#3a8f5c"><title>fixed 2 µs: OK 10</title></rect>

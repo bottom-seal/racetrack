@@ -1,55 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 410" width="760" height="410" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 254" width="760" height="254" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
 <title>Racetrack: time to map the race window, Raspberry Pi 5, log scale</title>
-<rect width="760" height="410" fill="#ffffff"/>
+<rect width="760" height="254" fill="#ffffff"/>
 <text x="16" y="24" font-size="15" font-weight="600" fill="#1f2328">Time to map the race window, naive cluster, 0–30 µs (seconds, log scale)</text>
-<line x1="250.0" y1="40" x2="250.0" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="250.0" y="398" text-anchor="middle" fill="#59636e" font-size="11">20 ms</text>
-<line x1="314.9" y1="40" x2="314.9" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="314.9" y="398" text-anchor="middle" fill="#59636e" font-size="11">50 ms</text>
-<line x1="363.9" y1="40" x2="363.9" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="363.9" y="398" text-anchor="middle" fill="#59636e" font-size="11">100 ms</text>
-<line x1="413.0" y1="40" x2="413.0" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="413.0" y="398" text-anchor="middle" fill="#59636e" font-size="11">200 ms</text>
-<line x1="477.9" y1="40" x2="477.9" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="477.9" y="398" text-anchor="middle" fill="#59636e" font-size="11">500 ms</text>
-<line x1="527.0" y1="40" x2="527.0" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="527.0" y="398" text-anchor="middle" fill="#59636e" font-size="11">1 s</text>
-<line x1="576.1" y1="40" x2="576.1" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="576.1" y="398" text-anchor="middle" fill="#59636e" font-size="11">2 s</text>
-<line x1="640.9" y1="40" x2="640.9" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="640.9" y="398" text-anchor="middle" fill="#59636e" font-size="11">5 s</text>
-<line x1="690.0" y1="40" x2="690.0" y2="382" stroke="#d8dee4" stroke-width="1"/>
-<text x="690.0" y="398" text-anchor="middle" fill="#59636e" font-size="11">10 s</text>
-<text x="16" y="56" font-weight="600" fill="#1f2328">Full map of the race window (racetrack -A)</text>
-<text x="242" y="81" text-anchor="end" fill="#1f2328">First adaptive search (V2)</text>
-<path d="M250,68 h393.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-393.7 z" fill="#2f6fdb"><title>First adaptive search (V2): 5.5 s</title></path>
-<text x="653.7" y="81" fill="#1f2328" font-weight="600">5.5 s</text>
-<text x="242" y="107" text-anchor="end" fill="#1f2328">Unchanged defaults, v1.0</text>
-<path d="M250,94 h368.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-368.8 z" fill="#2f6fdb"><title>Unchanged defaults, v1.0: 3.87 s</title></path>
-<text x="628.8" y="107" fill="#1f2328" font-weight="600">3.87 s</text>
-<text x="242" y="133" text-anchor="end" fill="#1f2328">-X: PIO FIFO read directly</text>
-<path d="M250,120 h314.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-314.2 z" fill="#2f6fdb"><title>-X: PIO FIFO read directly: 1.79 s</title></path>
-<text x="574.2" y="133" fill="#1f2328" font-weight="600">1.79 s</text>
-<text x="242" y="159" text-anchor="end" fill="#1f2328">-F: harness fast path</text>
-<path d="M250,146 h241.4 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-241.4 z" fill="#2f6fdb"><title>-F: harness fast path: 0.64 s</title></path>
-<text x="501.4" y="159" fill="#1f2328" font-weight="600">640 ms</text>
-<text x="242" y="185" text-anchor="end" fill="#1f2328">-F + no core dump</text>
-<path d="M250,172 h133.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-133.8 z" fill="#2f6fdb"><title>-F + no core dump: 0.14 s</title></path>
-<text x="393.8" y="185" fill="#1f2328" font-weight="600">140 ms</text>
-<text x="242" y="211" text-anchor="end" fill="#1f2328">--fast + cluster-static</text>
-<path d="M250,198 h101.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-101.7 z" fill="#2f6fdb"><title>--fast + cluster-static: 0.089 s</title></path>
-<text x="361.7" y="211" fill="#1f2328" font-weight="600">89 ms</text>
-<text x="16" y="250" font-weight="600" fill="#1f2328">Quick search (racetrack -A -Q)</text>
-<text x="242" y="275" text-anchor="end" fill="#1f2328">-Q</text>
-<path d="M250,262 h198.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-198.6 z" fill="#2f6fdb"><title>-Q: 0.35 s</title></path>
-<text x="458.6" y="275" fill="#1f2328" font-weight="600">350 ms</text>
-<text x="242" y="301" text-anchor="end" fill="#1f2328">-Q -F</text>
-<path d="M250,288 h133.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-133.8 z" fill="#2f6fdb"><title>-Q -F: 0.14 s</title></path>
-<text x="393.8" y="301" fill="#1f2328" font-weight="600">140 ms</text>
-<text x="242" y="327" text-anchor="end" fill="#1f2328">-Q -F + no core dump</text>
-<path d="M250,314 h79.4 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-79.4 z" fill="#2f6fdb"><title>-Q -F + no core dump: 0.065 s</title></path>
-<text x="339.4" y="327" fill="#1f2328" font-weight="600">65 ms</text>
-<text x="242" y="353" text-anchor="end" fill="#1f2328">-Q --fast (2 threads, overlap)</text>
-<path d="M250,340 h45.1 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-45.1 z" fill="#2f6fdb"><title>-Q --fast (2 threads, overlap): 0.04 s</title></path>
-<text x="305.1" y="353" fill="#1f2328" font-weight="600">40 ms</text>
+<line x1="250.0" y1="40" x2="250.0" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="250.0" y="242" text-anchor="middle" fill="#59636e" font-size="11">20 ms</text>
+<line x1="314.9" y1="40" x2="314.9" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="314.9" y="242" text-anchor="middle" fill="#59636e" font-size="11">50 ms</text>
+<line x1="363.9" y1="40" x2="363.9" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="363.9" y="242" text-anchor="middle" fill="#59636e" font-size="11">100 ms</text>
+<line x1="413.0" y1="40" x2="413.0" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="413.0" y="242" text-anchor="middle" fill="#59636e" font-size="11">200 ms</text>
+<line x1="477.9" y1="40" x2="477.9" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="477.9" y="242" text-anchor="middle" fill="#59636e" font-size="11">500 ms</text>
+<line x1="527.0" y1="40" x2="527.0" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="527.0" y="242" text-anchor="middle" fill="#59636e" font-size="11">1 s</text>
+<line x1="576.1" y1="40" x2="576.1" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="576.1" y="242" text-anchor="middle" fill="#59636e" font-size="11">2 s</text>
+<line x1="640.9" y1="40" x2="640.9" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="640.9" y="242" text-anchor="middle" fill="#59636e" font-size="11">5 s</text>
+<line x1="690.0" y1="40" x2="690.0" y2="226" stroke="#d8dee4" stroke-width="1"/>
+<text x="690.0" y="242" text-anchor="middle" fill="#59636e" font-size="11">10 s</text>
+<text x="16" y="56" font-weight="600" fill="#1f2328">Same racetrack binary (v1.0.1, from the card), full map</text>
+<text x="242" y="81" text-anchor="end" fill="#1f2328">Defaults (as originally measured)</text>
+<path d="M250,68 h365.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-365.0 z" fill="#2f6fdb"><title>Defaults (as originally measured): 3.67 s</title></path>
+<text x="625.0" y="81" fill="#1f2328" font-weight="600">3.67 s</text>
+<text x="242" y="107" text-anchor="end" fill="#1f2328">--fast</text>
+<path d="M250,94 h136.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-136.7 z" fill="#2f6fdb"><title>--fast: 0.146 s</title></path>
+<text x="396.7" y="107" fill="#1f2328" font-weight="600">146 ms</text>
+<text x="242" y="133" text-anchor="end" fill="#1f2328">--fast + cluster-static target</text>
+<path d="M250,120 h112.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-112.7 z" fill="#2f6fdb"><title>--fast + cluster-static target: 0.104 s</title></path>
+<text x="372.7" y="133" fill="#1f2328" font-weight="600">104 ms</text>
+<text x="16" y="172" font-weight="600" fill="#1f2328">Quick search</text>
+<text x="242" y="197" text-anchor="end" fill="#1f2328">--fast -Q</text>
+<path d="M250,184 h47.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-47.7 z" fill="#2f6fdb"><title>--fast -Q: 0.0415 s</title></path>
+<text x="307.7" y="197" fill="#1f2328" font-weight="600">41.5 ms</text>
 </svg>

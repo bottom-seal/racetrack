@@ -4,13 +4,15 @@
 
 > Built for, and submitted to, the [QNX Global Hackathon 2026](https://qnx.devpost.com/). Everything in this repo was created during the hackathon (November 2 to December 15, 2026).
 
-Racetrack fires an interrupt into a running QNX program at an exact moment inside a chosen code region, shot after shot, nanosecond by nanosecond. It maps which delays break the program, then runs the same map on the fixed version to show the window is gone.
+Racetrack fires an interrupt into a running QNX program at an exact moment inside a chosen code region, shot after shot, nanosecond by nanosecond. It maps which delays break the program. Run the same map on a corrected version, and you see whether the window is really gone.
+
+Racetrack **catches** the bug and measures it. It does not fix it: fixing the code is the developer's job. Each demo program comes in a naive version with the bug and a fixed version that serves as the **control**. The control shows that Racetrack reports a clean map when the race is not there.
 
 It runs on **QNX 8.0** on a **Raspberry Pi 5** and needs no extra hardware. The interrupt comes from a PIO state machine inside the Pi's own RP1 I/O chip, driven by a QNX driver we wrote for it.
 
-![LED demo: the naive program crashes on every shot and the LED goes dark; the fixed program never crashes](docs/media/led-demo.gif)
+![LED demo: the naive program crashes on every shot and the LED goes dark; the control never crashes](docs/media/led-demo.gif)
 
-*Naive program: every shot at 15 µs crashes it, and the LED goes dark while it restarts (slowed to 1 s so you can see it). Fixed program: 100 shots, 0 crashes. Full video: **[YouTube link to be added]**.*
+*Naive program: every shot at 15 µs crashes it, and the LED goes dark while it restarts (slowed to 1 s so you can see it). Control (fixed version): 100 shots, 0 crashes. Full video: **[YouTube link to be added]**.*
 
 ## What you get
 
@@ -19,24 +21,26 @@ It runs on **QNX 8.0** on a **Raspberry Pi 5** and needs no extra hardware. The 
 | **`racetrack`** | The race finder. Fires the wake interrupt at a chosen delay after the target raises a marker pin, classifies each shot (`OK`, `LOST`, `CRASH`, `CORRUPT`, `NOWAKE`), restarts crashed targets, and maps the window by sweep or by adaptive search. |
 | **RP1 PIO driver for QNX** | Loads and runs PIO programs on the Pi 5's RP1 chip through RP1's firmware mailbox. Nothing like it existed for QNX: Linux has `rp1-pio`, QNX had nothing. Racetrack uses it as a 5 ns-step injector. `pio_blink` is a standalone demo. |
 | **Marker library** (`libracetrack-marker`) | A small C library that turns any QNX program into a Racetrack target: mark the region, take the wake, report the outcome. Shipped as a prebuilt zip. |
-| **Two demo targets** | `cluster`, a dashboard with a lost-wakeup race (crashes), and `sensorlog`, a logger with a torn-write race (corrupt data). Each has a naive and a fixed version. |
+| **Two demo targets** | `cluster`, a dashboard with a lost-wakeup race (crashes), and `sensorlog`, a logger with a torn-write race (corrupt data). Each has a naive version with the bug and a fixed version as the control. |
 | **Boot image** | A QNX 8.0 IFS for the Pi 5 with all of the above, `slm` configs, and the RP1 interrupt fix that makes GPIO interrupts reach user space. |
 | **Pico injector (optional)** | Firmware for a Raspberry Pi Debug Probe that fires the wake from outside the Pi. An independent instrument for cross-checking. |
 
 ## Results
 
-### The race window, mapped and then gone
+### The race window, mapped, and the control
 
 The naive `cluster` checks for pending work, then goes to sleep. A wake interrupt that arrives in between is lost, and the program crashes. Racetrack sweeps the wake from 0 to 60 µs after the marker, 10 shots per µs:
 
-![Crash map: naive LOST 0–7 µs, CRASH 13–22 µs, OK from 25 µs; fixed OK everywhere](results/crash-map.svg)
+![Crash map: naive LOST 0–7 µs, CRASH 13–22 µs, OK from 25 µs; the control is OK everywhere](results/crash-map.svg)
+
+*Each bar is one wake delay, colored by the result of its shots. Top: the naive cluster, with the race. Bottom: the control, the same program with the race removed.*
 
 | | LOST | CRASH | OK |
 |---|---|---|---|
 | **naive** | 0–7 µs (mixed to 12) | 13–22 µs (mixed 8–24) | from 25 µs |
-| **fixed** | none | none | 0–60 µs, every shot |
+| **control** (fixed) | none | none | 0–60 µs, every shot |
 
-The fix uses standard QNX: the interrupt is delivered as a pulse that queues on a channel (`InterruptAttachEvent` → `MsgReceive`), so it can't be lost between the check and the sleep. Full data: [results/summary.md](results/summary.md).
+In the control, the interrupt is delivered as a pulse that queues on a channel (`InterruptAttachEvent` → `MsgReceive`), so it can't be lost between the check and the sleep. That is standard QNX, and Racetrack confirms it: no shot lost or crashed. Full data: [results/summary.md](results/summary.md).
 
 ### Two independent instruments agree
 
@@ -58,28 +62,40 @@ The edges agree within 1–2 µs. Data: [results/v2/summary.md](results/v2/summa
 | adaptive (`-A`) | 2335 ± 25 ns | 12307 ± 4 ns | 17370 ± 25 ns | 678 | 23 ms |
 | adaptive, 5 ns resolution, 3 runs | 2330–2333 ± 1 | 12309–12311 ± 1 | 17356–17362 ± 1 | ~900 | ~30 ms |
 
-The edges sit within 40 ns of the 5 / 15 / 20 µs predicted from the code. The fixed version (a priority-inheritance mutex) is OK on all 255 shots. Data: [results/v3/summary.md](results/v3/summary.md).
+The edges sit within 40 ns of the 5 / 15 / 20 µs predicted from the code. The control, which uses a priority-inheritance mutex, is OK on all 255 shots. Data: [results/v3/summary.md](results/v3/summary.md).
 
 ### Speed-ups
 
-Mapping the window started at 5.5 s. Most of the time went into restarting the crashed target, and most of that was our own test harness, not QNX: QNX's part of a 9.9 ms restart is about 0.7 ms.
+The same `racetrack` binary, v1.0.1, maps the cluster's whole race window (0–30 µs) in:
 
-![Time to map the race window, from 5.5 s down to 89 ms (full map) and 40 ms (quick search)](docs/media/speedups.svg)
-
-| Step | What changed | Full map |
+| Run | Full map, v1.0.1 on the card | Range over all our runs |
 |---|---|---|
-| First adaptive search | Bisects to each edge, then samples densely only there. A uniform sweep at the same resolution needs 7.6× the shots. | 5.5 s |
-| `-X` | Arms each shot through the PIO FIFO registers instead of a firmware call. | 1.79 s |
-| `-F` | Skips redundant pin setup, and polls for the restarted target every 50 µs instead of backing off 1, 2, 4 ms. | 0.64 s |
-| no core dump | The target's crash no longer waits for `dumper` to write a 1.9 MB core: 3.1 ms → 59 µs per crash. | 0.14 s |
-| `cluster-static` | A statically linked target skips the dynamic loader: restart 0.8 → 0.42 ms. | 89 ms |
-| `-Q` quick search | Places each shot where it tells the most about an edge per ms it costs, with the model update on 2 threads, overlapped with the restart. | 40 ms |
+| defaults, unoptimized, as originally measured | **3.67 s** | 3.67–3.87 s |
+| `--fast` | **146 ms** | 0.15–0.22 s |
+| `--fast` with the statically linked `cluster-static` target | **104 ms** | 89–114 ms |
+| `--fast -Q`, the quick search, which uses fewer shots at a little less precision | **41.5 ms** | 40–66 ms |
 
-Every speed-up was checked against the edges: they stay within the target's own 0.6–1.2 µs run-to-run drift. All of them are **off by default**, so a plain run measures exactly as originally measured. `--fast` turns on the ones with no effect on the result, and every result file records which were on. Data: [results/speed2/summary.md](results/speed2/summary.md).
+So the same binary maps the window about 25× faster with `--fast`, and the fastest full map needs the `cluster-static` target. Every run found the same edges, LOST→CRASH at 7.8–7.9 µs and CRASH→OK at 21.0–21.8 µs, within the target's own run-to-run drift. The quick search is less precise: 8.1 and 23.0 µs.
+
+![Time to map the race window with the same binary: 3.67 s by default, 146 ms with --fast, 104 ms with cluster-static, 41.5 ms with the quick search](docs/media/speedups.svg)
+
+Most of the time goes into restarting the crashed target. A default restart takes about 10 ms, but QNX's own share is only about 0.7 ms. The rest was our test harness and the core dump that QNX's `dumper` writes on every crash. `--fast` removes those:
+
+| Switch | What it changes |
+|---|---|
+| `-X` | Arms each shot through the PIO FIFO registers instead of a firmware call. |
+| `-F`: pincheck, poll | Skips pin setup the target has already done, and polls for the restarted target every 50 µs instead of backing off 1, 2, 4 ms. |
+| `-F`: nocore | No core dump for the target. A crash no longer waits for `dumper` to write 1.9 MB: 3.1 ms → 59 µs. |
+| `threads`, `overlap` | The quick search updates its model on 2 threads, overlapped with the restart. |
+| `cluster-static` (a build, not a switch) | A statically linked target skips the dynamic loader: restart 0.8 → 0.42 ms. |
+
+Every switch was checked against the edges: they stay within the target's own 0.6–1.2 µs run-to-run drift. All of them are **off by default**, so a plain run measures exactly as originally measured, and every result file records which were on. Data: [results/speed2/summary.md](results/speed2/summary.md).
 
 ### Hot standby
 
-With `-HH`, a second copy of the target waits ready. After a crash, Racetrack switches to it instead of restarting: **0.15 ms instead of 10 ms**, with the same edges. A faster background mode (`-H`) exists, but it moves the CRASH→OK edge 2–3 µs, so it is opt-in and documented as such. Data: [results/hot-standby/summary.md](results/hot-standby/summary.md).
+With `-HH`, a second copy of the target waits ready. After a crash, Racetrack switches to it instead of restarting: **0.15 ms**, compared with **0.85 ms** for the fast restart (`-F`), with the same edges.
+
+The default restart's ~10 ms is not a fair comparison: most of it is our harness and the core dump. QNX's own share of a restart is about 0.7 ms. A faster background mode (`-H`) exists, but it moves the CRASH→OK edge 2–3 µs, so it is opt-in and documented as such. Data: [results/hot-standby/summary.md](results/hot-standby/summary.md).
 
 ## Use only the library
 

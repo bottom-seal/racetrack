@@ -37,6 +37,8 @@ from latency import percentile, read_latencies  # noqa: E402
 
 LATENCY_MIN_DELAY_NS = 30000
 MODE_ORDER = ["naive", "fixed"]
+# The fixed version is the control: racetrack measures the bug, it does not fix it.
+PANEL_LABEL = {"naive": "naive (the bug)", "fixed": "fixed (control)"}
 RESULT_ORDER = ["LOST", "CRASH", "OK", "NOWAKE"]
 COLORS = {"LOST": "#d9822b", "CRASH": "#c23b3b", "OK": "#3a8f5c", "NOWAKE": "#888888"}
 OTHER_COLOR = "#444444"
@@ -173,7 +175,7 @@ def crash_map_svg(counts):
             out.append(f'<line x1="{left}" y1="{ty:.1f}" x2="{left + plot_w}" y2="{ty:.1f}" '
                        'stroke="#e0e0e0"/>')
             out.append(f'<text x="{left - 6}" y="{ty + 4:.1f}" text-anchor="end" fill="#444">{tick}</text>')
-        out.append(f'<text x="{left + 6}" y="{y0 + 2}" font-weight="bold" fill="#222">{mode}</text>')
+        out.append(f'<text x="{left + 6}" y="{y0 + 2}" font-weight="bold" fill="#222">{PANEL_LABEL.get(mode, mode)}</text>')
         for j, delay in enumerate(delays):
             by_result = counts[mode].get(delay, {})
             bx = left + j * slot + (slot - bar_w) / 2

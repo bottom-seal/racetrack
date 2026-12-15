@@ -69,6 +69,38 @@ typedef struct {
     uint64_t cycles_per_sec;
 } rt_cycle_reply_t;
 
+/* Startup timing (optional, for racetrack's restart breakdown). racetrack sends a bare rt_hdr_t with
+ * type RT_STARTUP after it has connected; a target built with this library replies with when each
+ * stage of its startup ended, a target without it answers ENOSYS and racetrack goes without. */
+#define RT_STARTUP 0x0401
+
+/* Set by racetrack -F: rt_open() skips the gpio-rp1 runs when the pins are already set up as they
+ * would leave them (a restart after a crash), only driving the marker and LED low. */
+#define RT_FAST_PINS_ENV  "RACETRACK_FAST_PINS"
+
+enum rt_stage {
+    RT_ST_START,   /* the program's code runs (a constructor of the library, before main()) */
+    RT_ST_OPEN,    /* rt_open() called */
+    RT_ST_MAPPED,  /* RP1 registers mapped */
+    RT_ST_PINS,    /* pins set up (gpio-rp1, or the -F check) */
+    RT_ST_OPENED,  /* rt_open() done (wake interrupt routing) */
+    RT_ST_WAKE,    /* wake interrupt attached */
+    RT_ST_NAMED,   /* name_attach() done: racetrack can connect from here */
+    RT_STAGES
+};
+
+#define RT_STARTUP_PINS_TOOL 0x1u  /* flags: the pins were set up by gpio-rp1 runs */
+#define RT_STARTUP_PINS_FAST 0x2u  /* flags: -F found them set up and skipped gpio-rp1 */
+
+typedef struct {
+    uint32_t stages;          /* RT_STAGES of the replying library */
+    uint32_t flags;           /* RT_STARTUP_PINS_* */
+    uint32_t tools;           /* gpio-rp1 runs (each a shell plus the tool) */
+    uint32_t reserved;
+    uint64_t t[8];            /* ClockCycles() at the end of each stage, 0 = not reached */
+    uint64_t cycles_per_sec;
+} rt_startup_reply_t;
+
 /* A request for one cycle. */
 rt_cycle_msg_t rt_cycle_request(void);
 

@@ -77,6 +77,9 @@ struct cluster {
     pid_t server;      /* process behind coid, kept after a crash to recognize a stale name */
     int coid;
     uint64_t lost_us;  /* when the last MsgSend failed */
+    /* restart breakdown, ClockCycles() */
+    uint64_t t_fail, t_kill, t_reaped, t_spawned, t_connected;
+    int tries;         /* name_open() calls of the last connect */
 };
 
 volatile sig_atomic_t stop_requested;
@@ -112,6 +115,108 @@ static double cycles_to_us(uint64_t c)
     return (double)c * 1e6 / (double)SYSPAGE_ENTRY(qtime)->cycles_per_sec;
 }
 
+/* Where a restart goes (-A and sweeps, without -S): from the failed MsgSend to the reconnect, in
+ * consecutive stamps. racetrack's own, plus the target's startup stages (RT_STARTUP), all in
+ * ClockCycles(), which is one clock for every process. Who owns each step: QNX (procnto, loader),
+ * target (its own main()), ours (racetrack or the marker library: the harness). */
+enum rb_step { RB_KILL, RB_REAP, RB_SPAWN, RB_LOAD, RB_MAIN, RB_MAP, RB_PINS, RB_ROUTE, RB_ATTACH, RB_NAME, RB_POLL,
+               RB_STEPS };
+static const char *const rb_names[RB_STEPS] = {
+    "crash seen -> kill: injector completion, CSV row (ours)",
+    "kill + waitpid: teardown of the crashed process (QNX)",
+    "posix_spawn() returns (QNX: procnto creates the process)",
+    "-> library constructor: loader, libc init (QNX)",
+    "-> rt_open(): the target's main() (target)",
+    "rt_open: I/O privity, map RP1 (QNX + ours)",
+    "pin setup: gpio-rp1 runs, or the -F check (ours)",
+    "wake IRQ routing, MIP/GIC (ours)",
+    "-> wake IRQ attached: display, channel, thread (target + QNX)",
+    "-> name_attach() done (QNX)",
+    "-> racetrack's name_open() succeeds: polling (ours)",
+};
+static struct {
+    int64_t sum[RB_STEPS], min[RB_STEPS], max[RB_STEPS];
+    long n;              /* restarts with the target's stages */
+    long n_plain;        /* restarts without them (target without RT_STARTUP) */
+    int64_t plain_sum;   /* those: spawned -> connected */
+    long tries, tools, fast, restarts;
+    long fail_errno[3];  /* the failed MsgSend: ESRCH, EBADF, other */
+    long dead_at_fail;   /* the child had already exited when the MsgSend failed */
+    long fail_n;
+} rb;
+
+static void rb_step(int i, int64_t dt)
+{
+    if (rb.n == 1 || dt < rb.min[i])
+        rb.min[i] = dt;
+    if (rb.n == 1 || dt > rb.max[i])
+        rb.max[i] = dt;
+    rb.sum[i] += dt;
+}
+
+/* A step can be negative: the child may run its constructor before posix_spawn() returns here. */
+static double scycles_to_us(int64_t c)
+{
+    return c < 0 ? -cycles_to_us((uint64_t)-c) : cycles_to_us((uint64_t)c);
+}
+
+static void rb_print(FILE *f)
+{
+    if (rb.restarts == 0)
+        return;
+    fprintf(f, "restart breakdown, %ld restarts (avg us, min, max):\n", rb.restarts);
+    if (rb.n > 0)
+        for (int i = 0; i < RB_STEPS; i++)
+            fprintf(f, "  %-64s %8.1f %8.1f %8.1f\n", rb_names[i], scycles_to_us(rb.sum[i] / rb.n),
+                    scycles_to_us(rb.min[i]), scycles_to_us(rb.max[i]));
+    if (rb.n_plain > 0)
+        fprintf(f, "  %ld restarts without the target's stages: spawned -> connected avg %.1f us\n", rb.n_plain,
+                scycles_to_us(rb.plain_sum / rb.n_plain));
+    fprintf(f, "  name_open tries per connect %.2f; gpio-rp1 runs per start %.2f; -F skipped them in %ld\n",
+            (double)rb.tries / rb.restarts, rb.n ? (double)rb.tools / rb.n : 0.0, rb.fast);
+    if (rb.fail_n)
+        fprintf(f, "crash detection: MsgSend failed with ESRCH %ld, EBADF %ld, other %ld; the child had already "
+                "exited (waitid WNOWAIT) at %ld of %ld\n", rb.fail_errno[0], rb.fail_errno[1], rb.fail_errno[2],
+                rb.dead_at_fail, rb.fail_n);
+}
+
+/* After a restart (its time already taken): ask the target for its startup stages and add them. */
+static void rb_add(const struct cluster *c)
+{
+    rt_hdr_t q = { .type = RT_STARTUP };
+    rt_startup_reply_t st;
+    rb.restarts++;
+    rb.tries += c->tries;
+    memset(&st, 0, sizeof st);
+    int ok = MsgSend(c->coid, &q, sizeof q, &st, sizeof st) == 0 && st.stages >= RT_STAGES;
+    for (int i = 0; ok && i < RT_STAGES; i++)
+        ok = st.t[i] != 0;
+    if (!ok) {
+        rb.n_plain++;
+        rb.plain_sum += (int64_t)(c->t_connected - c->t_spawned);
+        return;
+    }
+    uint64_t t[RB_STEPS + 1] = { c->t_fail, c->t_kill, c->t_reaped, c->t_spawned, st.t[RT_ST_START], st.t[RT_ST_OPEN],
+                                 st.t[RT_ST_MAPPED], st.t[RT_ST_PINS], st.t[RT_ST_OPENED], st.t[RT_ST_WAKE],
+                                 st.t[RT_ST_NAMED], c->t_connected };
+    rb.n++;
+    for (int i = 0; i < RB_STEPS; i++)
+        rb_step(i, (int64_t)(t[i + 1] - t[i]));
+    rb.tools += st.tools;
+    rb.fast += (st.flags & RT_STARTUP_PINS_FAST) != 0;
+}
+
+/* The MsgSend to the target failed: how, and was the child already gone (exited, not yet reaped)? */
+static void rb_fail(const struct cluster *c, int err)
+{
+    rb.fail_n++;
+    rb.fail_errno[err == ESRCH ? 0 : err == EBADF ? 1 : 2]++;
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    if (c->pid > 0 && waitid(P_PID, (id_t)c->pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == c->pid)
+        rb.dead_at_fail++;
+}
+
 static void tb_print(FILE *f, uint64_t wall)
 {
     uint64_t phases = 0;
@@ -130,6 +235,7 @@ static void tb_print(FILE *f, uint64_t wall)
     uint64_t rest = wall > phases ? wall - phases : 0;
     fprintf(f, "  %-10s %9.1f ms  %5.1f %%  (search logic, CSV, log lines)\n", "other", cycles_to_us(rest) / 1000,
             wall ? 100.0 * rest / wall : 0.0);
+    rb_print(f);
 }
 
 static void on_signal(int sig)
@@ -424,6 +530,7 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
     if (progress != stdout)
         posix_spawn_file_actions_adddup2(&fa, STDERR_FILENO, STDOUT_FILENO);
     int rc = posix_spawn(&c->pid, path, &fa, &attr, argv, environ);
+    c->t_spawned = ClockCycles();
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
@@ -446,11 +553,14 @@ static int cluster_connect(struct cluster *c, int timeout_ms)
 {
     uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
     useconds_t pause = 1000;
+    c->tries = 0;
     while (!stop_requested) {
+        c->tries++;
         c->coid = name_open(c->name, 0);
         if (c->coid != -1) {
             pid_t server = server_pid(c->coid);
             if (server == -1 || server != c->server) {
+                c->t_connected = ClockCycles();
                 if (server != -1)  /* keep the last known pid for the stale-name check */
                     c->server = server;
                 return 0;
@@ -546,9 +656,11 @@ static int cluster_restart(struct cluster *c, const struct options *o, struct re
 {
     pid_t old = c->server;
     uint64_t t0 = ClockCycles();
+    c->t_kill = t0;
     if (c->pid > 0)
         kill(c->pid, SIGKILL);
     cluster_reap(c);
+    c->t_reaped = ClockCycles();
     demo_label(o);
     demo_pause(o);
     if (stop_requested || cluster_start(c, o) == -1)
@@ -557,6 +669,8 @@ static int cluster_restart(struct cluster *c, const struct options *o, struct re
     long long us = (long long)(now_us() - c->lost_us);
     fprintf(progress, "%s %d replaced by %d after %lld us\n", c->label, old, c->server, us);
     add_restart(r, us);
+    if (!o->external)
+        rb_add(c);
     return 0;
 }
 
@@ -587,8 +701,12 @@ static int run_shot(struct cluster *c, long long delay_ns, struct shot *s)
     uint64_t t1 = ClockCycles();
     int rc = MsgSend(c->coid, &msg, sizeof msg, &reply, sizeof reply);
     uint64_t cycle = ClockCycles() - t1;
-    if (rc == -1 && errno != EINTR)
+    int send_errno = errno;
+    if (rc == -1 && errno != EINTR) {
         rp1_led_set(0);  /* the cluster is gone: first thing, before waiting for the injector */
+        c->t_fail = t1 + cycle;
+        rb_fail(c, send_errno);
+    }
     t0 = ClockCycles();
     s->inj = inj_result(delay_ns);
     tb_add(PH_DONE, t0);
@@ -756,6 +874,7 @@ int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts
         return -1;
     }
     memset(&tb, 0, sizeof tb);
+    memset(&rb, 0, sizeof rb);
     uint64_t t0 = ClockCycles();
     int rc = o->adaptive ? hunt(&c, o, on_shot, arg, total, restarts) : sweep(&c, o, on_shot, arg, total, restarts);
     uint64_t wall = ClockCycles() - t0;

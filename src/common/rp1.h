@@ -38,6 +38,13 @@ int rp1_setup_pins(void);
 /* Only the GPIO17 marker: RIO output, low (gpio-rp1). For the PIO injector's self-test. */
 int rp1_setup_marker(void);
 
+/* As rp1_setup_pins(), but if the pins are already set up as gpio-rp1 leaves them (a restart), only
+ * drive the marker and LED low and set *skipped. Reads CTRL, pads and RIO_OE to decide. */
+int rp1_setup_pins_fast(int *skipped);
+
+/* How many gpio-rp1 runs (system()) this process has made. */
+unsigned rp1_tool_runs(void);
+
 /* Input level of a bank 0 pin through SYS_RIO RIO_IN (works for any funcsel), or -1 if the RIO
  * block is not mapped (rp1_open() or rp1_led_open()). */
 int rp1_pin_level(unsigned pin);

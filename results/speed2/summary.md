@@ -33,3 +33,15 @@ QNX's own part is about 0.7 ms; about 9.1 ms is our test harness.
   - Every crash was seen as MsgSend ESRCH, and the child had never exited before that.
   - `dumper` is running and writes `/tmp/cluster.core` (1.9 MB, in RAM) on every crash.
   - Testing whether it causes the 3 ms needs stopping dumper, which waits for the owner's OK.
+
+## -F also turns core dumps off for the target (RLIMIT_CORE 0 around the spawn)
+- **dumper:** with it running, a crash takes about 3.1 ms to become known, because the process is not gone until its 1.9 MB core is written. With `slay dumper`, the same sweep took 71 us per crash, with the same borders. dumper was started again afterwards.
+- **`-F` now:** racetrack lowers RLIMIT_CORE to 0 only around the target's spawn, so dumper stays on for everything else.
+
+| Run (same binaries, back to back) | cycle CRASH | restart | Full search | Core file |
+|---|---|---|---|---|
+| `-A -W 100 -X -F` | **59 us** | 729 us | **0.14 s** (333 shots) | not written |
+| `-A -W 100 -X` | 3089 us | 9860 us | 1.52 s (333 shots) | written |
+
+- `-F` borders: 8069 +- 105 / 21415 +- 67, in line with every run above.
+- Quick search, `-Q -W 100 -X -F`, 3 runs: **64–66 ms**, 47 shots. Borders 8421–8984 / 22698–23290, within its usual ±0.3–0.7 us and the drift.

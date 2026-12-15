@@ -42,6 +42,7 @@
 #include <string.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
+#include <sys/resource.h>
 #include <sys/syspage.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -535,7 +536,21 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
     posix_spawn_file_actions_init(&fa);
     if (progress != stdout)
         posix_spawn_file_actions_adddup2(&fa, STDERR_FILENO, STDOUT_FILENO);
+    /* -F: no core dump for the target. dumper writes one on every crash (~3 ms, the process is not
+     * gone until it is written; speed2 E6). A child inherits its resource limits, so lower
+     * RLIMIT_CORE to 0 ("no core file", QNX setrlimit()) around the spawn only; dumper stays on for
+     * every other process, racetrack included. */
+    struct rlimit core_saved;
+    int core_off = o->fast && getrlimit(RLIMIT_CORE, &core_saved) == 0;
+    if (core_off) {
+        struct rlimit none = core_saved;
+        none.rlim_cur = 0;
+        if (setrlimit(RLIMIT_CORE, &none) == -1)
+            core_off = 0;
+    }
     int rc = posix_spawn(&c->pid, path, &fa, &attr, argv, environ);
+    if (core_off)
+        (void)setrlimit(RLIMIT_CORE, &core_saved);
     c->t_spawned = ClockCycles();
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
@@ -961,7 +976,8 @@ static void usage(const char *prog)
             "      cluster polls for the wake instead of sleeping to the next 1 ms tick\n"
             "  -F  harness fast path for restarts, NOT the restart as originally measured: the target's\n"
             "      marker library skips gpio-rp1 when the pins are already set up, and racetrack polls\n"
-            "      name_open() every 50 us instead of sleeping 1, 2, 4 .. ms; the restart line says -F\n"
+            "      name_open() every 50 us instead of sleeping 1, 2, 4 .. ms, and the target gets no\n"
+            "      core dump (RLIMIT_CORE 0: dumper's ~3 ms per crash); the restart line says -F\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"

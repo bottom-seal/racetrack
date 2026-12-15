@@ -17,10 +17,34 @@
 
 #include "rp1.h"
 
+_Static_assert(RT_STAGES <= 8, "rt_startup_reply_t.t[] holds every stage");
+
 _Static_assert(RT_PIN_MARKER == RP1_PIN_MARKER && RT_PIN_LED == RP1_PIN_LED &&
                RT_PIN_WAKE_PIO == RP1_PIN_WAKE_PIO && RT_PIN_WAKE_EXT == RP1_PIN_WAKE, "pins as in rp1.h");
 
 static int irq_id = -1;
+
+/* Startup timing for racetrack's restart breakdown (RT_STARTUP): ClockCycles() at the end of each
+ * stage, one read each. */
+static uint64_t stage_t[RT_STAGES];
+static uint32_t startup_flags;
+
+static void stage(enum rt_stage st)
+{
+    stage_t[st] = ClockCycles();
+}
+
+/* Runs before main() (after the loader and libc's init): when the program's own code starts. */
+__attribute__((constructor)) static void stage_start(void)
+{
+    stage(RT_ST_START);
+}
+
+static int fast_pins(void)
+{
+    const char *env = getenv(RT_FAST_PINS_ENV);
+    return env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
 
 static unsigned wake_pin_from(const rt_config *cfg)
 {
@@ -35,6 +59,7 @@ static unsigned wake_pin_from(const rt_config *cfg)
 int rt_open(const rt_config *cfg)
 {
     unsigned pin = wake_pin_from(cfg);
+    stage(RT_ST_OPEN);
     if (rp1_set_wake_pin(pin) == -1) {
         fprintf(stderr, "racetrack-marker: wake pin GPIO%u: only %u or %u\n", pin, RT_PIN_WAKE_PIO, RT_PIN_WAKE_EXT);
         return -1;
@@ -43,8 +68,17 @@ int rt_open(const rt_config *cfg)
         fprintf(stderr, "racetrack-marker: ThreadCtl(_NTO_TCTL_IO): %s (run as root)\n", strerror(errno));
         return -1;
     }
-    if (rp1_open() == -1 || rp1_setup_pins() == -1 || rp1_wake_irq_route() == -1)
+    if (rp1_open() == -1)
         return -1;  /* rp1.c said what failed */
+    stage(RT_ST_MAPPED);
+    int skipped = 0;
+    if ((fast_pins() ? rp1_setup_pins_fast(&skipped) : rp1_setup_pins()) == -1)
+        return -1;
+    startup_flags |= skipped ? RT_STARTUP_PINS_FAST : RT_STARTUP_PINS_TOOL;
+    stage(RT_ST_PINS);
+    if (rp1_wake_irq_route() == -1)
+        return -1;
+    stage(RT_ST_OPENED);
     return 0;
 }
 
@@ -75,6 +109,7 @@ int rt_wake_attach_event(const struct sigevent *ev)
     }
     irq_id = id;
     rp1_wake_irq_enable();
+    stage(RT_ST_WAKE);
     return id;
 }
 
@@ -149,6 +184,7 @@ int rt_service_attach(int chid, const char *name)
         fprintf(stderr, "racetrack-marker: name_attach %s: %s\n", name, strerror(errno));
         return -1;
     }
+    stage(RT_ST_NAMED);
     return 0;
 }
 
@@ -160,6 +196,11 @@ void rt_handle_message(int rcvid, const void *msg, rt_cycle_fn fn, void *arg)
     } else if (hdr->type == RT_CYCLE) {
         rt_cycle_reply_t reply = { .result = RT_OK, .cycles_per_sec = rp1_cycles_per_sec() };
         fn(arg, &reply);
+        MsgReply(rcvid, EOK, &reply, sizeof reply);
+    } else if (hdr->type == RT_STARTUP) {
+        rt_startup_reply_t reply = { .stages = RT_STAGES, .flags = startup_flags, .tools = rp1_tool_runs(),
+                                     .cycles_per_sec = rp1_cycles_per_sec() };
+        memcpy(reply.t, stage_t, sizeof stage_t);
         MsgReply(rcvid, EOK, &reply, sizeof reply);
     } else {
         MsgError(rcvid, ENOSYS);

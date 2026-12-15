@@ -48,7 +48,7 @@ test-host: build/host/adaptive_test build/host/marker_proto_test build/host/sens
 
 build/host/adaptive_test: test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c src/racetrack/adaptive.h
 	@mkdir -p $(dir $@)
-	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -o $@ test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c -lm
+	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -o $@ test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c -lm -pthread
 
 build/host/marker_proto_test: test/marker_proto_test.c src/libmarker/marker_proto.c src/libmarker/racetrack/marker_proto.h
 	@mkdir -p $(dir $@)

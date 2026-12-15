@@ -220,6 +220,12 @@ static void rb_fail(const struct cluster *c, int err)
         rb.dead_at_fail++;
 }
 
+/* -Q: what the search cost between shots, for tb_print(). */
+static struct {
+    int on;
+    double search_ms, model_ms, log_ms, hidden_ms;
+} qt;
+
 static void tb_print(FILE *f, uint64_t wall)
 {
     uint64_t phases = 0;
@@ -238,6 +244,10 @@ static void tb_print(FILE *f, uint64_t wall)
     uint64_t rest = wall > phases ? wall - phases : 0;
     fprintf(f, "  %-10s %9.1f ms  %5.1f %%  (search logic, CSV, log lines)\n", "other", cycles_to_us(rest) / 1000,
             wall ? 100.0 * rest / wall : 0.0);
+    if (qt.on)
+        fprintf(f, "  search     %9.1f ms between shots: model %.1f ms, log lines %.1f ms; %.1f ms of it while a restart"
+                " ran (hidden), %.1f ms on the critical path\n", qt.search_ms, qt.model_ms, qt.log_ms, qt.hidden_ms,
+                qt.search_ms - qt.hidden_ms);
     rb_print(f);
 }
 
@@ -833,28 +843,113 @@ struct hunt {
     struct ad_params *p;  /* -Q: its cost_ms[] follows the measured time per class */
     double ms_sum[SHOT_RESULTS];
     int ms_n[SHOT_RESULTS];
+    /* -Q: after a crash, hunt_shot() returns CRASH at once and the restarter thread restarts the
+     * cluster while the search picks the next shot; the next hunt_shot() waits for the restart.
+     * Only one of the two threads touches the cluster (and the restart statistics) at a time. */
+    int overlap;
+    pthread_t restarter;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    enum { RS_IDLE, RS_RUN, RS_DONE, RS_QUIT } job;
+    int pending;                /* a restart was handed to the restarter and not yet waited for */
+    int restart_rc;
+    uint64_t crash_t0, restart_end;  /* the crashed shot's start, the restart's end (ClockCycles) */
+    uint64_t returned;          /* when hunt_shot() last returned: the search runs from then on */
+    uint64_t search, hidden;    /* between shots, and of that the part while a restart ran */
 };
+
+static void *restarter(void *arg)
+{
+    struct hunt *h = arg;
+    pthread_mutex_lock(&h->mu);
+    for (;;) {
+        while (h->job == RS_IDLE || h->job == RS_DONE)
+            pthread_cond_wait(&h->cv, &h->mu);
+        if (h->job == RS_QUIT)
+            break;
+        pthread_mutex_unlock(&h->mu);
+        int rc = cluster_restart(h->c, h->o, h->restarts);
+        uint64_t end = ClockCycles();
+        pthread_mutex_lock(&h->mu);
+        h->restart_rc = rc;
+        h->restart_end = end;
+        h->job = RS_DONE;
+        pthread_cond_broadcast(&h->cv);
+    }
+    pthread_mutex_unlock(&h->mu);
+    return NULL;
+}
+
+static void cost_add(struct hunt *h, int cls, uint64_t cycles)
+{
+    h->ms_sum[cls] += cycles_to_us(cycles) / 1000;
+    h->ms_n[cls]++;
+    if (h->p)
+        h->p->cost_ms[cls] = h->ms_sum[cls] / h->ms_n[cls];
+}
+
+/* Waits for the restart handed to the restarter, if any; the crash's cost is its shot to the end of
+ * its restart, as without the overlap. */
+static void restart_wait(struct hunt *h)
+{
+    if (!h->pending)
+        return;
+    pthread_mutex_lock(&h->mu);
+    while (h->job != RS_DONE)
+        pthread_cond_wait(&h->cv, &h->mu);
+    h->job = RS_IDLE;
+    pthread_mutex_unlock(&h->mu);
+    h->pending = 0;
+    if (h->restart_rc == -1)
+        h->dead = 1;  /* the crashed shot counted, this one stops the search */
+    cost_add(h, SHOT_CRASH, h->restart_end - h->crash_t0);
+}
 
 /* One shot for ad_search(): run, record, restart the cluster after a crash. Returns the result. */
 static int hunt_shot(void *arg, long long delay_ns)
 {
     struct hunt *h = arg;
     struct shot s;
+    uint64_t t_in = ClockCycles();
+    if (h->returned) {
+        h->search += t_in - h->returned;
+        if (h->pending) {
+            uint64_t end = ClockCycles();  /* the restart ends at the latest now */
+            pthread_mutex_lock(&h->mu);
+            if (h->job == RS_DONE)
+                end = h->restart_end;
+            pthread_mutex_unlock(&h->mu);
+            end = end < t_in ? end : t_in;
+            h->hidden += end > h->returned ? end - h->returned : 0;
+        }
+    }
+    restart_wait(h);
+    int rc = -1;
     uint64_t t0 = ClockCycles();
     if (h->dead || stop_requested || run_shot(h->c, delay_ns, &s) == -1)
-        return -1;
+        goto out;
     h->total->result[s.result]++;
     h->total->inj[s.inj]++;
     if (h->on_shot(h->arg, delay_ns, &s))
-        return -1;
+        goto out;
+    rc = (int)s.result;
+    if (s.result == SHOT_CRASH && !stop_requested && h->overlap) {
+        h->crash_t0 = t0;
+        pthread_mutex_lock(&h->mu);
+        h->job = RS_RUN;
+        pthread_cond_broadcast(&h->cv);
+        pthread_mutex_unlock(&h->mu);
+        h->pending = 1;
+        goto out;
+    }
     if (s.result == SHOT_CRASH && !stop_requested && cluster_restart(h->c, h->o, h->restarts) == -1)
         h->dead = 1;  /* this shot counts, the next one stops the search */
-    h->ms_sum[s.result] += cycles_to_us(ClockCycles() - t0) / 1000;  /* the shot, its CSV row, a restart */
-    h->ms_n[s.result]++;
-    if (h->p)
-        h->p->cost_ms[s.result] = h->ms_sum[s.result] / h->ms_n[s.result];
-    return (int)s.result;
+    cost_add(h, s.result, ClockCycles() - t0);  /* the shot, its CSV row, a restart */
+out:
+    h->returned = ClockCycles();
+    return rc;
 }
+
 
 /* Returns 1 if the search ended early, 0 if it ran to the end. */
 static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, void *arg, struct counts *total,
@@ -870,7 +965,7 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
     p.quantum_ns = use_pio ? INJ_PIO_NS_PER_CYCLE : INJ_STEP_NS;
     p.names = rt_result_names;
     p.log = progress;
-    struct hunt h = { c, o, on_shot, arg, total, restarts, 0, NULL, { 0 }, { 0 } };
+    struct hunt h = { .c = c, .o = o, .on_shot = on_shot, .arg = arg, .total = total, .restarts = restarts };
     if (o->quick) {
         /* Until a class has been seen: the expected costs (ms). LOST and NOWAKE last the cluster's
          * wake timeout, a crash ~10 ms (detection, respawn, reconnect). Then the measured means. */
@@ -882,10 +977,30 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
         p.cost_ms[SHOT_CRASH] = 10.0;
         p.cost_ms[SHOT_CORRUPT] = 0.2;  /* the target replied, as for OK */
         h.p = &p;
+        /* Without the restarter the restarts run inline, as for ad_search(): the same result. */
+        h.overlap = pthread_mutex_init(&h.mu, NULL) == 0 && pthread_cond_init(&h.cv, NULL) == 0 &&
+                    pthread_create(&h.restarter, NULL, restarter, &h) == 0;
     }
 
     static struct ad_result r;
     int rc = o->quick ? ad_search_quick(&p, hunt_shot, &h, &r) : ad_search(&p, hunt_shot, &h, &r);
+    if (h.overlap) {
+        restart_wait(&h);
+        pthread_mutex_lock(&h.mu);
+        h.job = RS_QUIT;
+        pthread_cond_broadcast(&h.cv);
+        pthread_mutex_unlock(&h.mu);
+        pthread_join(h.restarter, NULL);
+        pthread_cond_destroy(&h.cv);
+        pthread_mutex_destroy(&h.mu);
+    }
+    if (o->quick) {
+        qt.on = 1;
+        qt.search_ms = cycles_to_us(h.search) / 1000;
+        qt.hidden_ms = cycles_to_us(h.hidden) / 1000;
+        qt.model_ms = 1000 * (r.seconds - r.shot_seconds - r.log_seconds);
+        qt.log_ms = 1000 * r.log_seconds;
+    }
     ad_print_summary(stderr, &p, &r);
     if (o->summary_path) {
         FILE *f = fopen(o->summary_path, "w");
@@ -911,6 +1026,7 @@ int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts
     }
     memset(&tb, 0, sizeof tb);
     memset(&rb, 0, sizeof rb);
+    memset(&qt, 0, sizeof qt);
     uint64_t t0 = ClockCycles();
     int rc = o->adaptive ? hunt(&c, o, on_shot, arg, total, restarts) : sweep(&c, o, on_shot, arg, total, restarts);
     uint64_t wall = ClockCycles() - t0;

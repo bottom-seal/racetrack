@@ -44,7 +44,7 @@
  * d and mass x d^2 of the outcome B, for each target crossing and for "plateau") is a sum over the
  * 48 x 5 (m, s) pairs of Phi times that pair's share of the cells. One pass over the cells (bins(),
  * only the sums the step needs)
- * fills the 240 shares; each candidate then costs 240 x 8 multiply-adds instead of a pass over up
+ * fills the 240 shares (folded into update()'s normalize pass when it can guess the step); each candidate then costs 240 x 8 multiply-adds instead of a pass over up
  * to 28440 cells, on one thread (no helper threads, so no hand-offs between shots). Same quantities
  * as summing cell by cell, rounded differently: the gains differ in the last bits, so on a near-tie
  * a shot could go to the other candidate (on the host test races, 1400 searches: same shots and
@@ -131,6 +131,7 @@ struct post {
     double pmass;                    /* plateau mass of the live cells, likewise */
     double bin[QK_MS][B_N];          /* bins(): each (m, s) pair's share */
     double tot[B_N];                 /* bins(): the same sums over all cells, unweighted by share */
+    int bins_for;                    /* bin and tot are for: 1 a plateau question, 0 a variance step, -1 none */
 };
 
 /* z where h Phi(z) + (1 - h) Phi(z - d) = q (z in units of s from m1). */
@@ -196,6 +197,7 @@ static void post_init(struct post *g, double from, double to)
                 }
     g->n = n;
     g->dead = 0;
+    g->bins_for = -1;
 }
 
 /* t[i * QK_S + j] = Phi((x - m_i) / s_j). */
@@ -230,10 +232,24 @@ static void compact(struct post *g)
     g->dead = 0;
 }
 
-/* stats = 0: leave g->mean, var, pmass stale (the caller refresh()es after a batch of updates). */
-static void update(struct post *g, double x, int nleft, int nright, int stats)
+static inline void bin_add(struct post *g, int k, double w, const double ref[QK_TARGETS], double tot[B_N], int lo,
+                           int hi);
+
+/* stats = 0: leave g->mean, var, pmass stale (the caller refresh()es after a batch of updates).
+ * With stats, bins_for = 1 or 0 also fills the bins for the next step (as bins() would, with d
+ * taken from the mean before this update: the placement's sums do not depend on that reference),
+ * -1 leaves them stale. */
+static void update(struct post *g, double x, int nleft, int nright, int stats, int bins_for)
 {
     phi_at(g, x, g->t);
+    double tot[B_N] = { 0 }, ref[QK_TARGETS] = { 0 };
+    if (!stats)
+        bins_for = -1;
+    if (bins_for >= 0) {
+        for (int t = 0; t < QK_TARGETS; t++)
+            ref[t] = g->mean[qk_target[t]];
+        memset(g->bin, 0, sizeof g->bin);
+    }
     double s = 0;
     for (int k = 0; k < g->n; k++) {
         /* probability of a B shot in cell k; 1 - h in float */
@@ -268,7 +284,14 @@ static void update(struct post *g, double x, int nleft, int nright, int stats)
         }
         if (g->plateau[k])
             pm += w;
+        if (bins_for == 1)
+            bin_add(g, k, w, ref, tot, B_ASK_LO, B_ASK_HI);
+        else if (bins_for == 0)
+            bin_add(g, k, w, ref, tot, B_VAR_LO, B_VAR_HI);
     }
+    if (bins_for >= 0)
+        memcpy(g->tot, tot, sizeof tot);
+    g->bins_for = bins_for;
     if (4 * g->dead > g->n)
         compact(g);
     if (!stats)
@@ -357,6 +380,7 @@ static void bins(struct post *g, int ask)
             bin_add(g, k, w, ref, tot, B_VAR_LO, B_VAR_HI);
     }
     memcpy(g->tot, tot, sizeof tot);
+    g->bins_for = ask;
 }
 
 /* sum_k w u p for the u lo .. hi-1 of bins(), at the delay whose Phi values are t. */
@@ -592,10 +616,11 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
     post_init(&g, from, to);
     for (int k = 0; k < s->n; k++)  /* earlier shots within reach of this edge */
         if (s->x[k] >= from - 2 * half && s->x[k] <= to + 2 * half && (s->cls[k] == a || s->cls[k] == b))
-            update(&g, (double)s->x[k], s->cls[k] == a, s->cls[k] == b, 0);
+            update(&g, (double)s->x[k], s->cls[k] == a, s->cls[k] == b, 0, -1);
 
     double mean[QK_Q], var[QK_Q];
     refresh(&g);
+    g.bins_for = -1;
     memcpy(mean, g.mean, sizeof mean);
     memcpy(var, g.var, sizeof var);
     for (int shot = 0; shot < p->shots_per_edge; shot++) {
@@ -620,7 +645,8 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
          * the shots go to x20 and x80. */
         double wt[QK_TARGETS] = { 1, 1 - pm, 1 };
         double now = target_var(var, wt), best = -1, best_x = mean[Q50];
-        bins(&g, ask);
+        if (g.bins_for != ask)  /* update() guessed the step wrong, or there was none */
+            bins(&g, ask);
         for (int c = 0; c < QK_CANDIDATES; c++) {
             double x = c0 + (c1 - c0) * c / (QK_CANDIDATES - 1), t[QK_MS], pa;
             phi_at(&g, x, t);
@@ -636,7 +662,10 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
         if (c < 0)
             break;
         if (c == a || c == b)
-            update(&g, (double)d, c == a, c == b, 1);
+            /* the bins for the next step, which asks if odd and the plateau is still open (a guess:
+             * its pmass is the one after this update) */
+            update(&g, (double)d, c == a, c == b, 1,
+                   shot + 1 == p->shots_per_edge ? -1 : ((shot + 1) & 1) && g.pmass > QK_ASK_LO && g.pmass < QK_ASK_HI);
         memcpy(mean, g.mean, sizeof mean);
         memcpy(var, g.var, sizeof var);
     }

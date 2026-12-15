@@ -340,6 +340,7 @@ A Pi header pin takes one jumper, so share each signal through a breadboard row:
 | CH1 (D0) | marker | 11 |
 | CH2 (D1) | wake (Pico injector) | 13 |
 | CH3 (D2) | LED | 15 |
+| CH4 (D3) | wake (PIO injector, GPIO23) | 16 |
 | GND | ground | any GND pin |
 
 To check the injector timing, capture at 24 MHz, triggered on the rising edge of CH1, and fire one shot:
@@ -348,7 +349,7 @@ To check the injector timing, capture at 24 MHz, triggered on the rising edge of
 sigrok-cli -d fx2lafw --config samplerate=24m --samples 1000000 --channels D0,D1,D2 --triggers D0=r --wait-trigger -O csv -o shot.csv
 ```
 
-The wake pulse's falling edge on CH2 should come the requested delay after the marker's rising edge on CH1. Our measurements are in `results/2026-12-14-analyzer-check.md`.
+The wake pulse's falling edge (CH2 for the Pico injector, CH4 for the PIO injector) should come the requested delay after the marker's rising edge on CH1. Add D3 to `--channels` for the PIO injector. With the PIO injector, `racetrack -I pio -X -K 50` fires 50 shots at delays from 0 to 30 µs, with racetrack driving the marker itself, for this check. Our measurements are in `results/2026-12-14-analyzer-check.md` (Pico injector) and `results/v2-stretch/analyzer-pio-delay.txt` (PIO injector: a constant 7 to 14 ns late). Long captures can drop samples; 16M samples at 24 MHz worked for us.
 
 ## Regenerate the results
 

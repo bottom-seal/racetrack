@@ -68,6 +68,8 @@ struct ad_result {
     int n_zones;
     long shots, coarse_shots, bisect_shots, band_shots;
     double seconds;
+    double shot_seconds, log_seconds;   /* ad_search_quick() only: of seconds, in the shot callback
+                                         * and writing log lines; the rest is the search's own CPU */
     int stopped;                /* the callback asked to stop; the result is partial */
 };
 

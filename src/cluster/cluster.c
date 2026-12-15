@@ -172,7 +172,8 @@ static void naive_start(void)
         errno = rc;
         die("pthread_create");
     }
-    sem_wait(&wake_ready);
+    if (!rt_is_standby())  /* a standby's thread attaches at activation, which waits for it */
+        sem_wait(&wake_ready);
 }
 
 static void naive_forget_old_wakes(void)
@@ -416,8 +417,10 @@ int main(int argc, char **argv)
         return 1;
     rt_led(1);
 
-    printf("cluster: %s mode, gap1 %u us, gap2 %u us, wake GPIO%u, serving '%s'\n",
-           mode == MODE_NAIVE ? "naive" : "fixed", gap1_us, gap2_us, rt_wake_pin(), RT_NAME);
+    const char *service = getenv(RT_SERVICE_ENV);
+    printf("cluster: %s mode, gap1 %u us, gap2 %u us, wake GPIO%u, serving '%s'%s\n",
+           mode == MODE_NAIVE ? "naive" : "fixed", gap1_us, gap2_us, rt_wake_pin(),
+           service && service[0] ? service : RT_NAME, rt_is_standby() ? " as hot standby" : "");
     fflush(stdout);
     return rt_serve(chid, run_cycle, NULL) == -1;
 }

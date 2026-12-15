@@ -24,6 +24,9 @@
 /* Set by racetrack -P to the service name it will connect to; rt_service_attach() uses it
  * instead of the program's own default, so a renamed or copied binary still matches. */
 #define RT_SERVICE_ENV    "RACETRACK_SERVICE"
+/* Set to "1" by racetrack -H for a hot standby instance: the program sets everything up but the wake
+ * interrupt, publishes its service and waits for RT_ACTIVATE (racetrack/marker.h, "hot standby"). */
+#define RT_STANDBY_ENV    "RACETRACK_STANDBY"
 
 /* Message types start above _IO_MAX (0x1FF, sys/iomsg.h): a name_attach() channel also receives
  * _IO_* messages such as _IO_CONNECT from name_open(). */
@@ -101,8 +104,28 @@ typedef struct {
     uint64_t cycles_per_sec;
 } rt_startup_reply_t;
 
+/* Hot standby: become the active instance (attach the wake interrupt, own the LED). The reply is a
+ * status only: EOK once the instance is armed and serves RT_CYCLE; an active instance answers EOK. */
+#define RT_ACTIVATE 0x0402
+
+/* Request: become the active instance (RT_ACTIVATE). */
+typedef struct {
+    rt_hdr_t hdr;
+} rt_activate_msg_t;
+
 /* A request for one cycle. */
 rt_cycle_msg_t rt_cycle_request(void);
+
+/* A request to activate a hot standby. */
+rt_activate_msg_t rt_activate_request(void);
+
+/* Nonzero if msg (at least len bytes) is a valid RT_ACTIVATE request. */
+int rt_is_activate_request(const void *msg, unsigned long len);
+
+/* racetrack -H gives every instance it spawns its own service name, "<service>-h<n>", so a new
+ * instance never has to take over a name still held by one that is dying. Writes it to buf and
+ * returns its length, or -1 if it does not fit (buf then holds ""). */
+int rt_instance_name(char *buf, unsigned long size, const char *service, unsigned n);
 
 /* Nonzero if msg (at least len bytes) is a valid RT_CYCLE request. */
 int rt_is_cycle_request(const void *msg, unsigned long len);

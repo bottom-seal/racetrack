@@ -47,6 +47,26 @@ int main(void)
     rt_hdr_t connect = { .type = 0x100 };  /* _IO_CONNECT */
     check(!rt_is_cycle_request(&connect, sizeof connect), "other message rejected");
 
+    /* Hot standby (-H): activation is its own message, never taken for a cycle or the reverse. */
+    rt_activate_msg_t act = rt_activate_request();
+    check(sizeof act == sizeof req && act.hdr.type == RT_ACTIVATE && act.hdr.subtype == 0 && act.hdr.reserved == 0,
+          "activate encoding");
+    check(RT_ACTIVATE > 0x1FF && RT_ACTIVATE != RT_CYCLE && RT_ACTIVATE != RT_STARTUP,
+          "activate above _IO_MAX, not a cycle or a startup query");
+    check(rt_is_activate_request(&act, sizeof act) && !rt_is_cycle_request(&act, sizeof act), "activate accepted");
+    check(!rt_is_activate_request(&req, sizeof req) && !rt_is_activate_request(&connect, sizeof connect),
+          "cycle and connect are not activations");
+    check(!rt_is_activate_request(&act, sizeof act - 1) && !rt_is_activate_request(NULL, 8), "short activate rejected");
+
+    char name[32];
+    check(rt_instance_name(name, sizeof name, RT_NAME, 0) == 20 && strcmp(name, "racetrack-cluster-h0") == 0,
+          "instance 0 name");
+    check(rt_instance_name(name, sizeof name, RT_NAME, 4294967295u) > 0 && strcmp(name, "racetrack-cluster-h4294967295") == 0,
+          "largest instance name fits");
+    char small[21];
+    check(rt_instance_name(small, sizeof small, RT_NAME, 1) == 20, "name exactly fits");
+    check(rt_instance_name(small, sizeof small, RT_NAME, 10) == -1 && small[0] == '\0', "too long -> -1, empty");
+
     long long ns = 123;
     rt_cycle_reply_t r = { .result = RT_OK, .t_marker = 1000, .t_wake = 0, .cycles_per_sec = 54000000 };
     check(!rt_reply_wake_delay_ns(&r, &ns) && ns == 123, "no wake time -> no delay");

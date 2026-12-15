@@ -68,7 +68,8 @@ void rt_mark_end(void);
 
 /* Attach the wake interrupt to an event (InterruptAttachEvent(), _NTO_INTR_FLAGS_TRK_MSK) and arm
  * the wake pin's edge interrupt. For SIGEV_INTR call it from the thread that will InterruptWait().
- * Returns the interrupt id, or -1. */
+ * Returns the interrupt id, or -1. In a hot standby the attach waits for activation (see below):
+ * other events return 0 at once, SIGEV_INTR blocks until then. */
 int rt_wake_attach_event(const struct sigevent *ev);
 
 /* The natural QNX way: the kernel turns each wake into a pulse with this code and priority on chid,
@@ -106,6 +107,21 @@ void rt_handle_message(int rcvid, const void *msg, rt_cycle_fn fn, void *arg);
 /* Serve chid forever: cycles through rt_handle_message(), a wake pulse outside a cycle is
  * acknowledged, disconnect pulses are cleaned up. Returns -1 only if MsgReceive() fails. */
 int rt_serve(int chid, rt_cycle_fn fn, void *arg);
+
+/* ---- hot standby (racetrack -H) ----
+ * racetrack -H keeps a second, fully started instance waiting, so a crash costs a switch instead of a
+ * process start. It spawns it with RACETRACK_STANDBY=1 under its own name ("<service>-h<n>").
+ * Such an instance does everything as usual except: rt_open() leaves the pins and the GIC config
+ * alone (the active instance set them, and gpio-rp1 would drive them low under it), the wake
+ * interrupt is not attached and rt_led() only remembers the wish. On RT_ACTIVATE (rt_handle_message())
+ * the library attaches the interrupt and switches the LED, then replies; RT_CYCLE before that is
+ * refused with EAGAIN.
+ * The one rule for the program: rt_wake_attach_event() with SIGEV_INTR blocks its thread until
+ * activation (that thread has to be the attacher), so the main thread must not wait for that call
+ * before rt_service_attach() while rt_is_standby(); activation itself waits for the attach. */
+
+/* Nonzero while this instance is a standby that has not been activated. */
+int rt_is_standby(void);
 
 /* ---- small helpers ---- */
 

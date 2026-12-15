@@ -45,6 +45,7 @@ struct options {
     int pio_direct; /* -X: try the PIO FIFO window instead of the firmware for each shot */
     const char *wake_timeout;  /* -W: passed to the spawned cluster as -W (us), NULL = its default */
     unsigned demo_ms;  /* -D: slowed restart for the demo video, 0 = off */
+    int fast;          /* -F: harness fast path for restarts (pins check, tight name_open polling) */
     int adaptive;      /* -A: adaptive search (adaptive.c) instead of the uniform sweep */
     int quick;         /* -Q: with -A, the quick search (quick.c) */
     long long resolution_ns;   /* -R: bisection target with -A */

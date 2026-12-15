@@ -57,6 +57,7 @@
 #define CONNECT_MS         2000      /* for a cluster we spawned */
 #define CONNECT_SLM_MS     3000      /* for slm to restart its cluster (-S) */
 #define CONNECT_POLL_US    20000     /* retry backoff: 1 ms, doubling up to this */
+#define CONNECT_FAST_US    50        /* -F: busy-wait this long between name_open() tries */
 #define SHOT_REPLY_MS      500
 #define SETUP_REPLY_MS     300
 #define ARM_DELAY_US       2000      /* let the injector parse SHOT before the marker rises */
@@ -512,6 +513,10 @@ static const char *spawn_cluster_args(const struct options *o, char **argv)
 static int cluster_spawn(struct cluster *c, const struct options *o)
 {
     char *argv[MAX_TARGET_ARGS + 6];
+    if (o->fast)  /* the marker library skips gpio-rp1 when the pins are already set up */
+        setenv(RT_FAST_PINS_ENV, "1", 1);
+    else
+        unsetenv(RT_FAST_PINS_ENV);
     const char *path = o->target_path ? spawn_target_args(o, argv) : spawn_cluster_args(o, argv);
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
      * and cluster_stop() relies on it.
@@ -547,9 +552,19 @@ static pid_t server_pid(int coid)
     return ConnectServerInfo(0, coid, &info) == coid ? info.pid : -1;
 }
 
-/* name_open() with retry and backoff. A name still served by the process that just failed
- * (c->server) is skipped: it can outlive the failed MsgSend() until its owner is fully gone. */
-static int cluster_connect(struct cluster *c, int timeout_ms)
+/* -F: wait between name_open() tries without sleeping: usleep() ends on a clock tick (1 ms), so the
+ * backoff below finds a target that is ready after ~5 ms only at ~7 ms or later. */
+static void spin_us(unsigned us)
+{
+    uint64_t end = ClockCycles() + (uint64_t)us * SYSPAGE_ENTRY(qtime)->cycles_per_sec / 1000000u;
+    while (ClockCycles() < end && !stop_requested) {
+    }
+}
+
+/* name_open() with retry and backoff (-F: tight polling). A name still served by the process that
+ * just failed (c->server) is skipped: it can outlive the failed MsgSend() until its owner is fully
+ * gone. */
+static int cluster_connect(struct cluster *c, int timeout_ms, int fast)
 {
     uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
     useconds_t pause = 1000;
@@ -575,6 +590,10 @@ static int cluster_connect(struct cluster *c, int timeout_ms)
         }
         if (now_ms() >= deadline)
             break;
+        if (fast) {
+            spin_us(CONNECT_FAST_US);
+            continue;
+        }
         usleep(pause);
         pause = pause * 2 < CONNECT_POLL_US ? pause * 2 : CONNECT_POLL_US;
     }
@@ -589,9 +608,9 @@ static int cluster_start(struct cluster *c, const struct options *o)
 {
     int rc;
     if (o->external)
-        rc = cluster_connect(c, CONNECT_SLM_MS + (int)o->demo_ms);
+        rc = cluster_connect(c, CONNECT_SLM_MS + (int)o->demo_ms, o->fast);
     else
-        rc = cluster_spawn(c, o) == -1 ? -1 : cluster_connect(c, CONNECT_MS);
+        rc = cluster_spawn(c, o) == -1 ? -1 : cluster_connect(c, CONNECT_MS, o->fast);
     if (rc == 0)
         rp1_led_set(1);
     return rc;
@@ -857,7 +876,8 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
         if (f == NULL) {
             fprintf(stderr, "racetrack: open %s: %s\n", o->summary_path, strerror(errno));
         } else {
-            fprintf(f, "racetrack -A%s, mode %s, injector %s\n", o->quick ? " -Q" : "", mode_tag(o), use_pio ? "pio" : o->tty);
+            fprintf(f, "racetrack -A%s%s, mode %s, injector %s\n", o->quick ? " -Q" : "",
+                    o->fast ? " -F (restarts without harness overhead)" : "", mode_tag(o), use_pio ? "pio" : o->tty);
             ad_print_summary(f, &p, &r);
             fclose(f);
         }
@@ -936,6 +956,9 @@ static void usage(const char *prog)
             "      if the self-test proves it works (else the firmware, as without -X); delays <= 327 us\n"
             "  -W  the spawned cluster's wake timeout (cluster -W; default 20000 us): a LOST cycle ends\n"
             "      after this long instead of 20 ms; does not change the race (the wake comes within ~35 us)\n"
+            "  -F  harness fast path for restarts, NOT the restart as originally measured: the target's\n"
+            "      marker library skips gpio-rp1 when the pins are already set up, and racetrack polls\n"
+            "      name_open() every 50 us instead of sleeping 1, 2, 4 .. ms; the restart line says -F\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
@@ -980,7 +1003,7 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTAQXm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:P:N:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAQXFm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:P:N:")) != -1) {
         switch (opt) {
         case 'd': o->daemon = 1; break;
         case 'A': o->adaptive = 1; break;
@@ -989,6 +1012,7 @@ static void parse_args(int argc, char **argv, struct options *o)
         case 'J': o->summary_path = optarg; break;
         case 'T': o->selftest = 1; break;
         case 'X': o->pio_direct = 1; break;
+        case 'F': o->fast = 1; break;
         case 'K': o->calibrate = atoi(optarg); break;
         case 'W': o->wake_timeout = optarg; break;
         case 'I':
@@ -1130,8 +1154,9 @@ int main(int argc, char **argv)
         fclose(csv);
     print_counts(rc ? "stopped, total:" : "done, total:", &total);
     if (restarts.n > 0)
-        fprintf(progress, "restart (%s) %d: min %lld avg %lld max %lld us%s\n", o.external ? "slm" : "racetrack",
+        fprintf(progress, "restart (%s) %d: min %lld avg %lld max %lld us%s%s\n", o.external ? "slm" : "racetrack",
                 restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us,
-                o.demo_ms > 0 ? " (DEMO MODE: includes the demo delay, not real restart time)" : "");
+                o.demo_ms > 0 ? " (DEMO MODE: includes the demo delay, not real restart time)" : "",
+                o.fast ? " (-F: harness overhead removed, not the restart as originally measured)" : "");
     return 0;
 }

@@ -312,6 +312,7 @@ svg text{font-family:Geist,system-ui,sans-serif}
    </div>
   </div>
   <p class="note">Hatched zones are borders where outcomes mix. The borders shift by about 0.6 to 1.2 µs between runs, because this race is genuinely fuzzy: the handler checks "am I awake?" and then draws, as two separate steps.</p>
+  <p class="note">This map is drawn from real runs. Racetrack saves every shot to a CSV and prints the zones and borders; <code>tools/make-results.py</code> turns the CSVs into a crash-map picture and a summary, like <a href="https://github.com/bottom-seal/racetrack/blob/main/results/crash-map.svg">this one from our runs</a>.</p>
  </div>
 </section>
 

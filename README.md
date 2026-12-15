@@ -73,9 +73,13 @@ All numbers come from runs on the Pi and are stored in [`results/`](results/). S
 
 ### Crash map of the cluster stand-in
 
+The cluster stand-in is a small program with a go-to-sleep sequence like a real instrument cluster's. Each cycle its main thread draws the gauges, then goes to sleep: it releases (unmaps) its display buffer, marks itself asleep and waits for a wake-up. The wake-up arrives as a hardware interrupt, handled in the race-prone version by a separate thread that checks "is the main thread asleep?" and, if not, draws a splash screen itself. Nothing protects that check from the go-to-sleep steps, so the outcome depends on when the interrupt lands: too early and the main thread is never told (LOST); between the release and "asleep" the splash draws on the released buffer (CRASH); late and it is handled normally (OK). The control takes the wake as a QNX pulse on its own channel, so it waits in the queue until the main thread is ready. Code: [src/cluster/cluster.c](src/cluster/cluster.c).
+
 <p align="center">
   <img src="results/crash-map.svg" alt="Crash map: LOST, then CRASH, then OK as the wake delay grows; the control is OK everywhere" width="720">
 </p>
+
+Racetrack saves every shot to a CSV (`-o`) and prints the zones and borders on the console. `python3 tools/make-results.py` turns the CSVs in `results/` into this picture (`results/crash-map.svg`) and a summary with the zones computed from the data; see [Regenerate the results](docs/setup.md#regenerate-the-results).
 
 | Wake delay after the marker | Race-prone version | Control |
 | --- | --- | --- |

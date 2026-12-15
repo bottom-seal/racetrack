@@ -55,8 +55,8 @@ the Pi's RP1 chip, or from an external probe).
 
 ```sh
 cd example && make                 # needs qcc from QNX SDP 8.0 (source qnxsdp-env.sh)
-racetrack -P /path/pair -I pio -s 0 -e 20000 -t 500 -r 5 -- -m naive   # CORRUPT for ~5 us
-racetrack -P /path/pair -I pio -s 0 -e 20000 -t 500 -r 5 -- -m fixed   # OK everywhere
+racetrack -P /path/pair -I pio -s 0 -e 30000 -t 1000 -r 5 -- -m naive  # a CORRUPT window
+racetrack -P /path/pair -I pio -s 0 -e 30000 -t 1000 -r 5 -- -m fixed  # OK everywhere
 ```
 
 ## Things to know

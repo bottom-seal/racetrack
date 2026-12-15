@@ -5,9 +5,11 @@
  * so the read waits for the update and every cycle is OK.
  *
  *   pair -m naive|fixed [-g gap_us] [-W wake_timeout_us] [-N service]
- *   racetrack -P /path/pair -I pio -s 0 -e 20000 -t 500 -r 5 -- -m naive
+ *   racetrack -P /path/pair -I pio -s 0 -e 30000 -t 1000 -r 5 -- -m naive
  *
- * Predicted (default gap 5 us): OK before the update, CORRUPT for about 5 us, then OK.
+ * Expected (default gap 20 us): OK for the first few us after the marker (the update's first write
+ * only becomes visible to the other core after that; measured on the Pi), then CORRUPT until about
+ * the end of the gap, then OK. A gap of only a few us is mostly hidden by that delay.
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
@@ -24,7 +26,7 @@
 #include <racetrack/marker.h>
 
 static int fixed;
-static unsigned gap_us = 5, wake_timeout_us = 20000;
+static unsigned gap_us = 20, wake_timeout_us = 20000;
 static volatile uint32_t rec_a, rec_b;   /* the shared record: a == b when consistent */
 static atomic_int torn;                  /* what the interrupt thread saw this cycle */
 static _Atomic uint64_t t_wake;

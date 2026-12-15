@@ -42,9 +42,11 @@
  * not visit the cells once per candidate: a shot's B probability is linear in the two Phi values of
  * its cell, Phi((x - m1) / s) and Phi((x - m2) / s), so every sum the placement needs (mass, mass x
  * d and mass x d^2 of the outcome B, for each target crossing and for "plateau") is a sum over the
- * 48 x 5 (m, s) pairs of Phi times that pair's share of the cells. One pass over the cells (bins())
- * fills the 240 shares; each candidate then costs 240 x 8 multiply-adds instead of a pass over up
- * to 28440 cells, on one thread (no helper threads, so no hand-offs between shots). Same quantities
+ * 48 x 5 (m, s) pairs of Phi times that pair's share of the cells. One pass over the cells (bins(),
+ * only the sums the step needs)
+ * fills the 240 shares (folded into update()'s normalize pass when it can guess the step); each
+ * candidate then costs 240 x 8 multiply-adds instead of a pass over up to 28440 cells. update()'s
+ * passes run on two threads, half the cells each (one helper, spin-then-block). Same quantities
  * as summing cell by cell, rounded differently: the gains differ in the last bits, so on a near-tie
  * a shot could go to the other candidate (on the host test races, 1400 searches: same shots and
  * estimates as summing cell by cell, every one). Pruned cells keep w = 0 until a quarter of the
@@ -53,6 +55,8 @@
  * SPDX-License-Identifier: MIT
  */
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,8 +108,13 @@ static const int qk_target[] = { Q20, Q50, Q80 };   /* what the placement tries 
 #define QK_TARGETS (int)(sizeof qk_target / sizeof qk_target[0])
 
 /* What bins() sums per (m, s) pair, each weighted by the cell's mass and its share of that pair:
- * mass, mass of plateau cells, mass x d and mass x d^2 for each target (d = x - mean). */
-enum { B_W, B_PLAT, B_D1, B_D2 = B_D1 + QK_TARGETS, B_N = B_D2 + QK_TARGETS };
+ * mass of plateau cells, mass, mass x d and mass x d^2 for each target (d = x - mean). A step needs
+ * only a range of them: a plateau question [B_PLAT, B_W], a variance step [B_W, B_N). */
+enum { B_PLAT, B_W, B_D1, B_D2 = B_D1 + QK_TARGETS, B_N = B_D2 + QK_TARGETS };
+#define B_ASK_LO B_PLAT
+#define B_ASK_HI B_D1
+#define B_VAR_LO B_W
+#define B_VAR_HI B_N
 
 /* The posterior on the grid: cell k has steps at m[i1] <= m[i2] (i1 == i2: one probit step),
  * s = qk_sigma[js], h = qk_h[jh] (the B share between the steps), crossing delays x[q][k] and
@@ -124,7 +133,9 @@ struct post {
     double mean[QK_Q], var[QK_Q];    /* moments() of the live cells, kept current by update() */
     double pmass;                    /* plateau mass of the live cells, likewise */
     double bin[QK_MS][B_N];          /* bins(): each (m, s) pair's share */
+    double bin2[QK_MS][B_N];         /* update(): the helper thread's half, added to bin */
     double tot[B_N];                 /* bins(): the same sums over all cells, unweighted by share */
+    int bins_for;                    /* bin and tot are for: 1 a plateau question, 0 a variance step, -1 none */
 };
 
 /* z where h Phi(z) + (1 - h) Phi(z - d) = q (z in units of s from m1). */
@@ -190,6 +201,7 @@ static void post_init(struct post *g, double from, double to)
                 }
     g->n = n;
     g->dead = 0;
+    g->bins_for = -1;
 }
 
 /* t[i * QK_S + j] = Phi((x - m_i) / s_j). */
@@ -224,36 +236,148 @@ static void compact(struct post *g)
     g->dead = 0;
 }
 
-/* stats = 0: leave g->mean, var, pmass stale (the caller refresh()es after a batch of updates). */
-static void update(struct post *g, double x, int nleft, int nright, int stats)
+static inline void bin_add(const struct post *g, int k, double w, const double ref[QK_TARGETS], double tot[B_N],
+                           double (*bin)[B_N], int lo, int hi);
+
+/* A helper thread for update(): pool_run(fn) runs fn(0) on the caller and fn(1) on the helper, and
+ * returns when both are done. Between shots only. Each side spins up to QK_SPIN_US for the other
+ * before it blocks on a condvar: update() hands off twice in a row, and a condvar wake-up can cost
+ * as much as a half pass. If the helper can't be started, the caller runs both halves itself: the
+ * same numbers, only slower. */
+#define QK_SPIN_US 50
+
+static void (*pool_fn)(int b);
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t go, done;
+    atomic_uint gen;       /* bumped per job */
+    atomic_int pending;    /* the helper's half not finished yet */
+    atomic_int helper_asleep, caller_asleep;
+    int started;           /* 1 = helper running, -1 = failed to start */
+} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
+
+static double spin_now_us(void)
 {
-    phi_at(g, x, g->t);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+}
+
+static void *helper(void *arg)
+{
+    (void)arg;
+    unsigned seen = 0;
+    for (;;) {
+        double until = spin_now_us() + QK_SPIN_US;
+        while (atomic_load(&pool.gen) == seen && spin_now_us() < until) {
+        }
+        if (atomic_load(&pool.gen) == seen) {
+            pthread_mutex_lock(&pool.mu);
+            atomic_store(&pool.helper_asleep, 1);  /* before the check: pool_run() sees one or the other */
+            while (atomic_load(&pool.gen) == seen)
+                pthread_cond_wait(&pool.go, &pool.mu);
+            atomic_store(&pool.helper_asleep, 0);
+            pthread_mutex_unlock(&pool.mu);
+        }
+        seen = atomic_load(&pool.gen);
+        pool_fn(1);
+        atomic_store(&pool.pending, 0);
+        if (atomic_load(&pool.caller_asleep)) {
+            pthread_mutex_lock(&pool.mu);
+            pthread_cond_signal(&pool.done);
+            pthread_mutex_unlock(&pool.mu);
+        }
+    }
+    return NULL;
+}
+
+static void pool_run(void (*fn)(int b))
+{
+    pool_fn = fn;
+    if (pool.started == 0) {
+        pthread_attr_t attr;
+        pthread_t tid;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pool.started = pthread_create(&tid, &attr, helper, NULL) == 0 ? 1 : -1;
+        pthread_attr_destroy(&attr);
+    }
+    if (pool.started < 0) {
+        fn(0);
+        fn(1);
+        return;
+    }
+    atomic_store(&pool.pending, 1);
+    atomic_fetch_add(&pool.gen, 1);
+    if (atomic_load(&pool.helper_asleep)) {
+        pthread_mutex_lock(&pool.mu);
+        pthread_cond_signal(&pool.go);
+        pthread_mutex_unlock(&pool.mu);
+    }
+    fn(0);
+    double until = spin_now_us() + QK_SPIN_US;
+    while (atomic_load(&pool.pending) && spin_now_us() < until) {
+    }
+    if (atomic_load(&pool.pending)) {
+        pthread_mutex_lock(&pool.mu);
+        atomic_store(&pool.caller_asleep, 1);
+        while (atomic_load(&pool.pending))
+            pthread_cond_wait(&pool.done, &pool.mu);
+        atomic_store(&pool.caller_asleep, 0);
+        pthread_mutex_unlock(&pool.mu);
+    }
+}
+
+/* One update(), shared with the helper: half b of the cells is [b n / 2, (b + 1) n / 2). */
+static struct {
+    struct post *g;
+    int nleft, nright, stats, bins_for;
+    double s, ref[QK_TARGETS];
+    struct {
+        double s, sw, m[QK_Q], m2[QK_Q], pm, tot[B_N];
+        int dead;
+    } part[2];
+} up;
+
+/* Pass 1: the likelihood of the shot into w, and its sum. */
+static void up_pass1(int b)
+{
+    struct post *g = up.g;
+    int lo = (int)((long)g->n * b / 2), hi = (int)((long)g->n * (b + 1) / 2);
     double s = 0;
-    for (int k = 0; k < g->n; k++) {
+    for (int k = lo; k < hi; k++) {
         /* probability of a B shot in cell k; 1 - h in float */
         double p = QK_LAPSE / 2 + (1 - QK_LAPSE) * (g->h[k] * g->t[g->k1[k]] + (1 - g->h[k]) * g->t[g->k2[k]]);
         double w = g->w[k];
-        for (int i = 0; i < nleft; i++)   /* counts are 0 or 1: no pow() */
+        for (int i = 0; i < up.nleft; i++)   /* counts are 0 or 1: no pow() */
             w *= 1 - p;
-        for (int i = 0; i < nright; i++)
+        for (int i = 0; i < up.nright; i++)
             w *= p;
         g->w[k] = w;
         s += w;
     }
-    /* Normalize and prune (w = 0), and in the same pass (same cells, same order, so the same sums
-     * as separate passes) the moments and the plateau mass of what is left. */
-    double sw = 0, m[QK_Q] = { 0 }, m2[QK_Q] = { 0 }, pm = 0;
-    for (int k = 0; k < g->n; k++) {
+    up.part[b].s = s;
+}
+
+/* Pass 2: normalize and prune (w = 0), and in the same pass the moments, the plateau mass and the
+ * bins of what is left. */
+static void up_pass2(int b)
+{
+    struct post *g = up.g;
+    int lo = (int)((long)g->n * b / 2), hi = (int)((long)g->n * (b + 1) / 2), dead = 0;
+    double sw = 0, m[QK_Q] = { 0 }, m2[QK_Q] = { 0 }, pm = 0, tot[B_N] = { 0 }, s = up.s;
+    double (*bin)[B_N] = b ? g->bin2 : g->bin;
+    for (int k = lo; k < hi; k++) {
         if (g->w[k] == 0)
             continue;
         double w = g->w[k] / s;
         if (w < QK_PRUNE) {
             g->w[k] = 0;
-            g->dead++;
+            dead++;
             continue;
         }
         g->w[k] = w;
-        if (!stats)
+        if (!up.stats)
             continue;
         sw += w;
         for (int q = 0; q < QK_Q; q++) {
@@ -262,15 +386,62 @@ static void update(struct post *g, double x, int nleft, int nright, int stats)
         }
         if (g->plateau[k])
             pm += w;
+        if (up.bins_for == 1)
+            bin_add(g, k, w, up.ref, tot, bin, B_ASK_LO, B_ASK_HI);
+        else if (up.bins_for == 0)
+            bin_add(g, k, w, up.ref, tot, bin, B_VAR_LO, B_VAR_HI);
     }
+    up.part[b].sw = sw;
+    up.part[b].pm = pm;
+    up.part[b].dead = dead;
+    memcpy(up.part[b].m, m, sizeof m);
+    memcpy(up.part[b].m2, m2, sizeof m2);
+    memcpy(up.part[b].tot, tot, sizeof tot);
+}
+
+/* stats = 0: leave g->mean, var, pmass stale (the caller refresh()es after a batch of updates).
+ * With stats, bins_for = 1 or 0 also fills the bins for the next step (as bins() would, with d
+ * taken from the mean before this update: the placement's sums do not depend on that reference),
+ * -1 leaves them stale. Each pass runs on two threads, a half of the cells each; the halves' sums
+ * are added at the end (so rounded differently from one pass over all cells). */
+static void update(struct post *g, double x, int nleft, int nright, int stats, int bins_for)
+{
+    phi_at(g, x, g->t);
+    if (!stats)
+        bins_for = -1;
+    up.g = g;
+    up.nleft = nleft;
+    up.nright = nright;
+    up.stats = stats;
+    up.bins_for = bins_for;
+    if (bins_for >= 0) {
+        for (int t = 0; t < QK_TARGETS; t++)
+            up.ref[t] = g->mean[qk_target[t]];
+        memset(g->bin, 0, sizeof g->bin);
+        memset(g->bin2, 0, sizeof g->bin2);
+    }
+    pool_run(up_pass1);
+    up.s = up.part[0].s + up.part[1].s;
+    pool_run(up_pass2);
+    g->dead += up.part[0].dead + up.part[1].dead;
+    if (bins_for >= 0) {
+        int lo = bins_for ? B_ASK_LO : B_VAR_LO, hi = bins_for ? B_ASK_HI : B_VAR_HI;
+        for (int b = 0; b < QK_MS; b++)
+            for (int j = lo; j < hi; j++)
+                g->bin[b][j] += g->bin2[b][j];
+        for (int j = 0; j < B_N; j++)
+            g->tot[j] = up.part[0].tot[j] + up.part[1].tot[j];
+    }
+    g->bins_for = bins_for;
     if (4 * g->dead > g->n)
         compact(g);
     if (!stats)
         return;
-    g->pmass = pm;
+    double sw = up.part[0].sw + up.part[1].sw;
+    g->pmass = up.part[0].pm + up.part[1].pm;
     for (int q = 0; q < QK_Q; q++) {
-        g->mean[q] = m[q] / sw;
-        g->var[q] = m2[q] / sw - g->mean[q] * g->mean[q];
+        g->mean[q] = (up.part[0].m[q] + up.part[1].m[q]) / sw;
+        g->var[q] = (up.part[0].m2[q] + up.part[1].m2[q]) / sw - g->mean[q] * g->mean[q];
         if (g->var[q] < 0)
             g->var[q] = 0;
     }
@@ -310,41 +481,58 @@ static void refresh(struct post *g)
  *     p = l/2 + (1 - l) (h t[k1] + (1 - h) t[k2]),   t = Phi((x - m) / s),
  * so for any per-cell value u:  sum_k w u p = l/2 sum_k w u + (1 - l) sum_b t[b] bin_u[b],  where
  * bin_u[b] = sum of w u h over the cells with k1 == b plus w u (1 - h) over those with k2 == b. */
-static void bins(struct post *g)
+/* Adds cell k (mass w) to the bins and to tot[], the sums u lo .. hi-1 only; d = x - ref. */
+static inline void bin_add(const struct post *g, int k, double w, const double ref[QK_TARGETS], double tot[B_N],
+                           double (*bin)[B_N], int lo, int hi)
 {
-    memset(g->bin, 0, sizeof g->bin);
-    memset(g->tot, 0, sizeof g->tot);
-    for (int k = 0; k < g->n; k++) {
-        double w = g->w[k], u[B_N];
-        if (w == 0)
-            continue;
-        u[B_W] = w;
-        u[B_PLAT] = g->plateau[k] ? w : 0;
+    double u[B_N];
+    u[B_PLAT] = g->plateau[k] ? w : 0;
+    u[B_W] = w;
+    if (hi > B_D1)
         for (int t = 0; t < QK_TARGETS; t++) {
-            double d = g->x[qk_target[t]][k] - g->mean[qk_target[t]];
+            double d = g->x[qk_target[t]][k] - ref[t];
             u[B_D1 + t] = w * d;
             u[B_D2 + t] = w * d * d;
         }
-        double h1 = g->h[k], h2 = 1 - g->h[k];
-        double *b1 = g->bin[g->k1[k]], *b2 = g->bin[g->k2[k]];
-        for (int j = 0; j < B_N; j++) {
-            g->tot[j] += u[j];
-            b1[j] += h1 * u[j];
-        }
-        if (h2 != 0)  /* one step: k2 == k1 and h 1 */
-            for (int j = 0; j < B_N; j++)
-                b2[j] += h2 * u[j];
+    double h1 = g->h[k], h2 = 1 - g->h[k];
+    double *b1 = bin[g->k1[k]], *b2 = bin[g->k2[k]];
+    for (int j = lo; j < hi; j++) {
+        tot[j] += u[j];
+        b1[j] += h1 * u[j];
     }
+    if (h2 != 0)  /* one step: k2 == k1 and h 1 */
+        for (int j = lo; j < hi; j++)
+            b2[j] += h2 * u[j];
 }
 
-/* sum_k w u p for every u of bins(), at the delay whose Phi values are t. */
-static void b_sums(const struct post *g, const double t[QK_MS], double out[B_N])
+/* The bins for a plateau question (ask) or a variance step. */
+static void bins(struct post *g, int ask)
+{
+    double tot[B_N] = { 0 }, ref[QK_TARGETS];
+    for (int t = 0; t < QK_TARGETS; t++)
+        ref[t] = g->mean[qk_target[t]];
+    memset(g->bin, 0, sizeof g->bin);
+    for (int k = 0; k < g->n; k++) {
+        double w = g->w[k];
+        if (w == 0)
+            continue;
+        if (ask)
+            bin_add(g, k, w, ref, tot, g->bin, B_ASK_LO, B_ASK_HI);
+        else
+            bin_add(g, k, w, ref, tot, g->bin, B_VAR_LO, B_VAR_HI);
+    }
+    memcpy(g->tot, tot, sizeof tot);
+    g->bins_for = ask;
+}
+
+/* sum_k w u p for the u lo .. hi-1 of bins(), at the delay whose Phi values are t. */
+static void b_sums(const struct post *g, const double t[QK_MS], int lo, int hi, double out[B_N])
 {
     double acc[B_N] = { 0 };
     for (int b = 0; b < QK_MS; b++)
-        for (int j = 0; j < B_N; j++)
+        for (int j = lo; j < hi; j++)
             acc[j] += t[b] * g->bin[b][j];
-    for (int j = 0; j < B_N; j++)
+    for (int j = lo; j < hi; j++)
         out[j] = QK_LAPSE / 2 * g->tot[j] + (1 - QK_LAPSE) * acc[j];
 }
 
@@ -353,7 +541,7 @@ static void b_sums(const struct post *g, const double t[QK_MS], double out[B_N])
 static double expected_var(const struct post *g, const double t[QK_MS], const double wt[QK_TARGETS], double *pa)
 {
     double b[B_N];
-    b_sums(g, t, b);
+    b_sums(g, t, B_VAR_LO, B_VAR_HI, b);
     double sb = b[B_W], sa = g->tot[B_W] - sb, v = 0;
     for (int k = 0; k < QK_TARGETS; k++) {
         double b1 = b[B_D1 + k], b2 = b[B_D2 + k], a1 = g->tot[B_D1 + k] - b1, a2 = g->tot[B_D2 + k] - b2;
@@ -373,7 +561,7 @@ static double entropy(double p)
 static double plateau_info(const struct post *g, const double t[QK_MS], double *pa)
 {
     double b[B_N];
-    b_sums(g, t, b);
+    b_sums(g, t, B_ASK_LO, B_ASK_HI, b);
     double wp = g->tot[B_PLAT], wn = g->tot[B_W] - wp, wpb = b[B_PLAT], wnb = b[B_W] - wpb;
     double s = wp + wn, pp = wp / s;
     double bp = wp > 0 ? fmin(fmax(wpb / wp, 0), 1) : 0, bn = wn > 0 ? fmin(fmax(wnb / wn, 0), 1) : 0;
@@ -570,10 +758,11 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
     post_init(&g, from, to);
     for (int k = 0; k < s->n; k++)  /* earlier shots within reach of this edge */
         if (s->x[k] >= from - 2 * half && s->x[k] <= to + 2 * half && (s->cls[k] == a || s->cls[k] == b))
-            update(&g, (double)s->x[k], s->cls[k] == a, s->cls[k] == b, 0);
+            update(&g, (double)s->x[k], s->cls[k] == a, s->cls[k] == b, 0, -1);
 
     double mean[QK_Q], var[QK_Q];
     refresh(&g);
+    g.bins_for = -1;
     memcpy(mean, g.mean, sizeof mean);
     memcpy(var, g.var, sizeof var);
     for (int shot = 0; shot < p->shots_per_edge; shot++) {
@@ -598,7 +787,8 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
          * the shots go to x20 and x80. */
         double wt[QK_TARGETS] = { 1, 1 - pm, 1 };
         double now = target_var(var, wt), best = -1, best_x = mean[Q50];
-        bins(&g);
+        if (g.bins_for != ask)  /* update() guessed the step wrong, or there was none */
+            bins(&g, ask);
         for (int c = 0; c < QK_CANDIDATES; c++) {
             double x = c0 + (c1 - c0) * c / (QK_CANDIDATES - 1), t[QK_MS], pa;
             phi_at(&g, x, t);
@@ -614,7 +804,10 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
         if (c < 0)
             break;
         if (c == a || c == b)
-            update(&g, (double)d, c == a, c == b, 1);
+            /* the bins for the next step, which asks if odd and the plateau is still open (a guess:
+             * its pmass is the one after this update) */
+            update(&g, (double)d, c == a, c == b, 1,
+                   shot + 1 == p->shots_per_edge ? -1 : ((shot + 1) & 1) && g.pmass > QK_ASK_LO && g.pmass < QK_ASK_HI);
         memcpy(mean, g.mean, sizeof mean);
         memcpy(var, g.var, sizeof var);
     }

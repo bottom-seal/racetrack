@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" width="820" height="400" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <rect width="820" height="400" rx="16" fill="#101418"/>
+  <text x="30" y="40" font-size="20" font-weight="700" fill="#e8eef4">LED demo wiring: Raspberry Pi 5 header, pins 1 to 20 of 40</text>
+  <text x="30" y="64" font-size="14" fill="#8a97a3">Seen from above, USB and Ethernet ports to the right. Pins 11 and 16 stay free: the injector uses them inside the chip.</text>
+  <!-- header -->
+  <rect x="60" y="100" width="440" height="100" rx="8" fill="#1b2630" stroke="#3a4856"/>
+  <g font-size="11" fill="#8a97a3" text-anchor="middle">
+    <!-- top row even pins, bottom row odd pins; column c at x = 90 + 42*(c-1) -->
+    <text x="90" y="94">2</text><text x="132" y="94">4</text><text x="174" y="94">6</text><text x="216" y="94">8</text><text x="258" y="94">10</text><text x="300" y="94">12</text><text x="384" y="94">16</text><text x="426" y="94">18</text><text x="468" y="94">20</text>
+    <text x="90" y="216">1</text><text x="132" y="216">3</text><text x="174" y="216">5</text><text x="216" y="216">7</text><text x="258" y="216">9</text><text x="300" y="216">11</text><text x="342" y="216">13</text><text x="426" y="216">17</text><text x="468" y="216">19</text>
+  </g>
+  <g fill="#c9a24a">
+    <circle cx="90" cy="125" r="9"/><circle cx="132" cy="125" r="9"/><circle cx="174" cy="125" r="9"/><circle cx="216" cy="125" r="9"/><circle cx="258" cy="125" r="9"/><circle cx="300" cy="125" r="9"/><circle cx="426" cy="125" r="9"/><circle cx="468" cy="125" r="9"/>
+    <circle cx="90" cy="175" r="9"/><circle cx="132" cy="175" r="9"/><circle cx="174" cy="175" r="9"/><circle cx="216" cy="175" r="9"/><circle cx="258" cy="175" r="9"/><circle cx="342" cy="175" r="9"/><circle cx="426" cy="175" r="9"/><circle cx="468" cy="175" r="9"/>
+  </g>
+  <!-- pin 1 square marker -->
+  <rect x="80" y="165" width="20" height="20" fill="none" stroke="#e8eef4" stroke-width="1.5"/>
+  <!-- free pins 11 and 16 -->
+  <circle cx="300" cy="175" r="9" fill="#1b2630" stroke="#5aa9e6" stroke-width="2.5" stroke-dasharray="3 2"/>
+  <circle cx="384" cy="125" r="9" fill="#1b2630" stroke="#5aa9e6" stroke-width="2.5" stroke-dasharray="3 2"/>
+  <!-- used pins -->
+  <circle cx="342" cy="125" r="10" fill="#7f8c99" stroke="#e8eef4" stroke-width="2"/>
+  <circle cx="384" cy="175" r="10" fill="#8cf0a0" stroke="#e8eef4" stroke-width="2"/>
+  <!-- wires -->
+  <path d="M384 185 V300 H560" fill="none" stroke="#8cf0a0" stroke-width="4" stroke-linecap="round"/>
+  <path d="M342 115 V80 H760 V300 H720" fill="none" stroke="#7f8c99" stroke-width="4" stroke-linecap="round"/>
+  <!-- resistor -->
+  <rect x="560" y="288" width="70" height="24" rx="6" fill="#d8c49a" stroke="#a08a5a"/>
+  <g stroke="#8a5a2a" stroke-width="5"><line x1="575" y1="288" x2="575" y2="312"/><line x1="590" y1="288" x2="590" y2="312"/><line x1="605" y1="288" x2="605" y2="312"/></g>
+  <path d="M630 300 H660" stroke="#8cf0a0" stroke-width="4"/>
+  <!-- LED symbol -->
+  <polygon points="660,282 660,318 690,300" fill="#ffd27a"/>
+  <line x1="692" y1="280" x2="692" y2="320" stroke="#ffd27a" stroke-width="4"/>
+  <path d="M692 300 H720" stroke="#7f8c99" stroke-width="4"/>
+  <g stroke="#ffd27a" stroke-width="2"><line x1="672" y1="272" x2="684" y2="256"/><line x1="684" y1="276" x2="696" y2="260"/></g>
+  <g font-size="11" text-anchor="middle"><text x="327" y="94" fill="#e8eef4">14</text><text x="369" y="216" fill="#e8eef4">15</text></g>
+  <!-- labels -->
+  <g font-size="14" fill="#e8eef4">
+    <text x="396" y="250">pin 15 · GPIO22 (status LED)</text>
+    <text x="520" y="100">pin 14 · GND</text>
+    <text x="540" y="340">220 Ω to 1 kΩ</text>
+    <text x="640" y="340">LED</text>
+  </g>
+  <g font-size="12" fill="#8a97a3">
+    <text x="640" y="356">long leg on the resistor side</text>
+    <text x="640" y="372">short leg to GND</text>
+  </g>
+  <g font-size="13" fill="#5aa9e6">
+    <text x="60" y="270">dashed: keep free</text>
+    <text x="60" y="288">pin 11 · GPIO17 marker</text>
+    <text x="60" y="306">pin 16 · GPIO23 wake</text>
+  </g>
+</svg>

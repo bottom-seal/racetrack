@@ -50,6 +50,23 @@ The LED shows whether our test program (a stand-in for an instrument cluster) is
 
 ▶ **Full demo video:** [Watch on YouTube](https://www.youtube.com/watch?v=DamjTBA9j8c)
 
+### Reproduce the LED demo
+
+The demo needs one LED and one resistor (220 Ω to 1 kΩ) on the header. Connect pin 15 (GPIO22) to the resistor, the resistor to the LED's long leg, and the LED's short leg to pin 14 (GND). Leave pins 11 and 16 free.
+
+<p align="center">
+  <img src="docs/media/led-wiring.svg" alt="LED wiring: header pin 15 (GPIO22) to a resistor, then the LED, then pin 14 (GND); pins 11 and 16 left free" width="720">
+</p>
+
+Then, on the Pi:
+
+```sh
+racetrack -m naive -I pio -s 12000 -e 12000 -t 1000 -r 8 -D 1000   # race-prone: 8 crashes, the LED blinks 8 times
+racetrack -m fixed -I pio -s 0 -e 30000 -t 100 -r 300               # control: 90,300 shots, the LED stays on
+```
+
+`-D 1000` holds each restart for 1 s so the blink is visible; without it a restart takes about 10 ms. More detail is in the [setup guide](docs/setup.md#watch-the-crashes-on-an-led).
+
 ## Results
 
 All numbers come from runs on the Pi and are stored in [`results/`](results/). Since v1.0, every file Racetrack writes starts with the exact command and the options that were on.

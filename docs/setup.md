@@ -251,6 +251,8 @@ slay racetrack
 
 Connect GPIO22 (header pin 15) to the resistor, the resistor to the LED's long leg, and the LED's short leg to GND (pin 14).
 
+![LED wiring: pin 15 to a resistor, then the LED, then pin 14](media/led-wiring.svg)
+
 The LED is on while the cluster runs and off while it is crashed or restarting. A normal restart takes about 10 ms, too short to see. `-D 1000` adds a 1 s pause before each restart, so each crash shows as a 1 s blink:
 
 ```sh

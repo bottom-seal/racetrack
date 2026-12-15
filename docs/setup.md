@@ -40,7 +40,7 @@ Start from a fresh clone. An old `build/` folder can hold files built before a c
 1. Clone the repo, then turn on the commit hooks. This step is needed only if you will commit:
 
 	```sh
-	git clone <repo-url> racetrack
+	git clone https://github.com/bottom-seal/racetrack.git racetrack
 	cd racetrack
 	tools/setup-dev.sh
 	```

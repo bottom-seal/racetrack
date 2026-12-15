@@ -1,206 +1,278 @@
-# Racetrack
+<h1 align="center">Racetrack: Catch the Timing Bugs Bench Tests Miss</h1>
 
-**Find, measure and prove fixed race conditions in QNX programs, on real hardware.**
+<p align="center">
+  A tool that makes microsecond-wide interrupt races in QNX programs happen on demand, on real hardware, and maps exactly which timings break the program.
+  <br>
+  QNX 8.0 · Raspberry Pi 5 · no extra hardware needed
+  <br>
+  Submitted to the <a href="https://qnx.devpost.com/">QNX Global Hackathon 2026</a>. Everything in this repo was created during the hackathon (November 2 to December 15, 2026).
+</p>
 
-> Built for, and submitted to, the [QNX Global Hackathon 2026](https://qnx.devpost.com/). Everything in this repo was created during the hackathon (November 2 to December 15, 2026).
+<p align="center">
+  <a href="VIDEO_LINK">Demo video (under 3 min)</a> ·
+  <a href="docs/setup.md">Setup guide</a> ·
+  <a href="marker/README.md">Marker library</a> ·
+  <a href="../../releases/latest">Download</a>
+</p>
 
-Racetrack fires an interrupt into a running QNX program at an exact moment inside a chosen code region, shot after shot, nanosecond by nanosecond. It maps which delays break the program. Run the same map on a corrected version, and you see whether the window is really gone.
+---
 
-Racetrack **catches** the bug and measures it. It does not fix it: fixing the code is the developer's job. Each demo program comes in a naive version with the bug and a fixed version that serves as the **control**. The control shows that Racetrack reports a clean map when the race is not there.
+## What it is
 
-It runs on **QNX 8.0** on a **Raspberry Pi 5** and needs no extra hardware. The interrupt comes from a PIO state machine inside the Pi's own RP1 I/O chip, driven by a QNX driver we wrote for it.
+Racetrack is a testing tool for QNX 8.0 on the Raspberry Pi 5. It finds **race conditions between an interrupt and the code it interrupts**: bugs that only happen when an event arrives inside a window a few microseconds wide.
 
-![LED demo: the naive program crashes on every shot and the LED goes dark; the control never crashes](docs/media/led-demo.gif)
+You add one call, `rt_mark()`, at the start of the risky code in your program. Racetrack then fires a hardware wake-up at an exact delay after that mark, 5 ns at a time, shot after shot. It records how each shot ends and draws a **crash map**: which delays are fine, which are lost, and which crash or corrupt the program.
 
-*Naive program: every shot at 15 µs crashes it, and the LED goes dark while it restarts (slowed to 1 s so you can see it). Control (fixed version): 100 shots, 0 crashes. Full video: **[YouTube link to be added]**.*
+Racetrack catches the bug and shows you where it is. It does not fix your code. For each test program we also include a correctly written version as a **control**, to show that a clean map really means "no race".
 
-## What you get
+The finished product has three parts:
 
-| Part | What it is |
-|---|---|
-| **`racetrack`** | The race finder. Fires the wake interrupt at a chosen delay after the target raises a marker pin, classifies each shot (`OK`, `LOST`, `CRASH`, `CORRUPT`, `NOWAKE`), restarts crashed targets, and maps the window by sweep or by adaptive search. |
-| **RP1 PIO driver for QNX** | Loads and runs PIO programs on the Pi 5's RP1 chip through RP1's firmware mailbox. Nothing like it existed for QNX: Linux has `rp1-pio`, QNX had nothing. Racetrack uses it as a 5 ns-step injector. `pio_blink` is a standalone demo. |
-| **Marker library** (`libracetrack-marker`) | A small C library that turns any QNX program into a Racetrack target: mark the region, take the wake, report the outcome. Shipped as a prebuilt zip. |
-| **Two demo targets** | `cluster`, a dashboard with a lost-wakeup race (crashes), and `sensorlog`, a logger with a torn-write race (corrupt data). Each has a naive version with the bug and a fixed version as the control. |
-| **Boot image** | A QNX 8.0 IFS for the Pi 5 with all of the above, `slm` configs, and the RP1 interrupt fix that makes GPIO interrupts reach user space. |
-| **Pico injector (optional)** | Firmware for a Raspberry Pi Debug Probe that fires the wake from outside the Pi. An independent instrument for cross-checking. |
+| Part | What it is | Who it's for |
+| --- | --- | --- |
+| `racetrack` | The tool: injector driver, search, crash map, `/dev/racetrack` | Anyone testing a QNX program on a Pi 5 |
+| Marker library | `rt_mark()` and friends, a header plus a static library | Anyone who wants to make their own program testable. See [Get only the library](#get-only-the-library) |
+| Boot image | A ready QNX 8.0 image for the Pi 5 with everything included | Anyone who wants to try it in 5 minutes |
+
+## Why this matters
+
+In 2025, Ford recalled about 585,000 vehicles over one timing bug (NHTSA recalls [25V540](https://www.nhtsa.gov/recalls?nhtsaId=25V540) and [25V788](https://www.nhtsa.gov/recalls?nhtsaId=25V788)). If a wake-up message on the CAN bus arrived in a narrow window while the instrument cluster was going to sleep, the cluster hit a memory-protection fault and went blank.
+
+We don't know what OS those clusters run, and we did not reproduce Ford's code. What matters is the *kind* of bug: an interrupt racing a state change. It's common in embedded systems and almost impossible to test for. The window is tiny, so bench tests almost never hit it, and adding logging changes the timing enough to hide it. Racetrack makes that kind of bug show up on demand, at a known moment, every time.
+
+## Demo
+
+<p align="center">
+  <img src="docs/media/led-demo.gif" alt="LED demo: the race-prone cluster crashes and the LED blinks off on each crash; the control stays lit" width="560">
+</p>
+
+The LED shows whether our test program (a stand-in for an instrument cluster) is alive. With the race-prone version, every shot inside the window crashes it, and it is restarted, so the LED blinks off (the demo slows each restart to 1 s so you can see it). With the control version, the LED stays lit through 90,300 shots across the whole 0 to 30 µs range.
+
+▶ **Full demo video:** [VIDEO_LINK](VIDEO_LINK)
 
 ## Results
 
-### The race window, mapped, and the control
+All numbers come from runs on the Pi and are stored in [`results/`](results/). Since v1.0, every file Racetrack writes starts with the exact command and the options that were on.
 
-The naive `cluster` checks for pending work, then goes to sleep. A wake interrupt that arrives in between is lost, and the program crashes. Racetrack sweeps the wake from 0 to 60 µs after the marker, 10 shots per µs:
+### Crash map of the cluster stand-in
 
-![Crash map: naive LOST 0–7 µs, CRASH 13–22 µs, OK from 25 µs; the control is OK everywhere](results/crash-map.svg)
+<p align="center">
+  <img src="results/crash-map.svg" alt="Crash map: LOST, then CRASH, then OK as the wake delay grows; the control is OK everywhere" width="720">
+</p>
 
-*Each bar is one wake delay, colored by the result of its shots. Top: the naive cluster, with the race. Bottom: the control, the same program with the race removed.*
+| Wake delay after the marker | Race-prone version | Control |
+| --- | --- | --- |
+| 0 to 7 µs | LOST (the wake is missed, and the cycle ends by timeout) | OK |
+| 8 to 12 µs | border: LOST and CRASH mixed | OK |
+| 13 to 22 µs | CRASH (the wake handler draws on a framebuffer that was just unmapped) | OK |
+| 23 to 24 µs | border: CRASH and OK mixed | OK |
+| 25 to 60 µs | OK | OK |
 
-| | LOST | CRASH | OK |
-|---|---|---|---|
-| **naive** | 0–7 µs (mixed to 12) | 13–22 µs (mixed 8–24) | from 25 µs |
-| **control** (fixed) | none | none | 0–60 µs, every shot |
+The control was OK on 610 of 610 shots with the external injector, and 155 of 155 in each on-board 0 to 30 µs sweep. The borders move by about 0.6 to 1.2 µs from run to run, because this race is genuinely fuzzy (see [What we learned](#what-we-learned)). Data: [results/summary.md](results/summary.md), [results/v3/summary.md](results/v3/summary.md).
 
-In the control, the interrupt is delivered as a pulse that queues on a channel (`InterruptAttachEvent` → `MsgReceive`), so it can't be lost between the check and the sleep. That is standard QNX, and Racetrack confirms it: no shot lost or crashed. Full data: [results/summary.md](results/summary.md).
+### It works on other programs too
 
-### Two independent instruments agree
+`sensorlog` is a second, unrelated program: an interrupt thread writes sensor samples into a double buffer while the main program publishes them. Racetrack found all three borders about 37 ns from where the code puts them, each with a standard error of about 1 ns, in about 30 ms:
 
-The same sweep, with the wake from the PIO injector inside the Pi and from the external Pico probe, back to back:
+| Outcome | Border found | Expected from the code |
+| --- | --- | --- |
+| CORRUPT (torn record, caught by a checksum) | 5.04 µs | 5 µs |
+| LOST (sample dropped) | 15.04 µs | 15 µs |
+| OK | 20.04 µs | 20 µs |
 
-| Injector | LOST | CRASH | OK from |
-|---|---|---|---|
-| PIO (inside the Pi) | 0–7 µs | 11–21 µs | 24 µs |
-| Pico probe (outside) | 0–8 µs | 14–21 µs | 25 µs |
+These are measured from the marker to the moment the interrupt thread runs. Since sensorlog's borders are sharp to a few nanoseconds, the cluster's fuzzy borders are real behaviour of that race, not noise in our instrument. Its control, which uses a priority-inheritance mutex, is OK on 255 of 255 shots. Data: [results/v3/summary.md](results/v3/summary.md).
 
-The edges agree within 1–2 µs. Data: [results/v2/summary.md](results/v2/summary.md).
+The marker library comes with a third, 127-line example ([`marker/example/pair.c`](marker/example/pair.c)). In a 0 to 30 µs sweep, Racetrack finds its CORRUPT window on 78 of 155 shots, and its control is OK on 155 of 155 ([results/card-check/summary.md](results/card-check/summary.md)).
 
-### Any program, not only our demo
+### Timing accuracy
 
-`sensorlog` has a different race: a torn two-word record. With the marker library, Racetrack maps it without knowing anything about the program:
-
-| Search | OK→CORRUPT | CORRUPT→LOST | LOST→OK | Shots | Time |
-|---|---|---|---|---|---|
-| adaptive (`-A`) | 2335 ± 25 ns | 12307 ± 4 ns | 17370 ± 25 ns | 678 | 23 ms |
-| adaptive, 5 ns resolution, 3 runs | 2330–2333 ± 1 | 12309–12311 ± 1 | 17356–17362 ± 1 | ~900 | ~30 ms |
-
-The edges sit within 40 ns of the 5 / 15 / 20 µs predicted from the code. The control, which uses a priority-inheritance mutex, is OK on all 255 shots. Data: [results/v3/summary.md](results/v3/summary.md).
+We checked both injectors with a logic analyzer (24 MHz, so 41.7 ns per sample). The on-board injector lands on average 7 to 14 ns after the requested delay ([results/v2-stretch/analyzer-pio-delay.txt](results/v2-stretch/analyzer-pio-delay.txt)). The external injector lands within one analyzer sample from 1 to 60 µs ([results/2026-12-14-analyzer-check.md](results/2026-12-14-analyzer-check.md)), and it missed 0 of 1,220 shots in the sweeps behind the crash map.
 
 ### Speed-ups
 
-The same `racetrack` binary, v1.0.1, maps the cluster's whole race window (0–30 µs) in:
+A plain `racetrack` run uses no speed-ups, so by default it measures the program exactly as it is. `--fast` turns on the safe ones, `-Z <name>` turns any single one back off, and every results file records which were on. We checked each one against a back-to-back normal run before merging it.
 
-| Run | Full map, v1.0.1 on the card | Range over all our runs |
-|---|---|---|
-| defaults, unoptimized, as originally measured | **3.67 s** | 3.67–3.87 s |
-| `--fast` | **146 ms** | 0.15–0.22 s |
-| `--fast` with the statically linked `cluster-static` target | **104 ms** | 89–114 ms |
-| `--fast -Q`, the quick search, which uses fewer shots at a little less precision | **41.5 ms** | 40–66 ms |
+| Speed-up | Gain | Trade-off |
+| --- | --- | --- |
+| Write the delay straight into the PIO's FIFO, skipping RP1's firmware (`-X`) | host work per shot down to about 1.7 µs | a self-test checks it first; if it fails, Racetrack falls back to the firmware |
+| Shorter wait before calling a shot LOST (`-W`) | 20 ms → 0.16 ms per LOST shot | must stay above the last delay plus 50 µs; keeps a core busy |
+| Fast restart (`-F`): skip pin setup that is already done, poll for the restarted program, no core dump | about 13 ms → about 0.8 ms per crash | nothing left to inspect after a crash |
+| Program built with its libraries included (`cluster-static`) | restart 0.8 → 0.42 ms | a slightly different binary from the one under test |
+| Quick search (`-Q`): 47 well-chosen shots plus a model | about 330 → 47 shots | less precise (about ±0.3 to 0.7 µs vs about ±0.1 µs) |
+| Search maths on a second thread, during the restart | 35 → 26 ms of maths | another busy core |
+| Hot standby (`-HH`): a spare copy takes over after a crash | service back in about 0.14 to 0.22 ms | `-H` (spare started in the background) widens the crash window by about 2 to 3 µs; `-HH` doesn't |
 
-So the same binary maps the window about 25× faster with `--fast`, and the fastest full map needs the `cluster-static` target. Every run found the same edges, LOST→CRASH at 7.8–7.9 µs and CRASH→OK at 21.0–21.8 µs, within the target's own run-to-run drift. The quick search is less precise: 8.1 and 23.0 µs.
+Together they take a full adaptive map of the cluster from about 1.5 to 5.5 s in our earlier runs to about 0.14 to 0.16 s with `--fast`, and about 0.09 to 0.11 s with `cluster-static`, with the same borders within the cluster's run-to-run drift. `--fast -Q` maps the cluster in about 40 ms. A check that short can run at boot or on every build, not only in the lab. Data: [results/speed2/summary.md](results/speed2/summary.md), [results/hot-standby/summary.md](results/hot-standby/summary.md), [results/card-check/summary.md](results/card-check/summary.md), and [docs/design.md](docs/design.md) for every option and its side effect.
 
-![Time to map the race window with the same binary: 3.67 s by default, 146 ms with --fast, 104 ms with cluster-static, 41.5 ms with the quick search](docs/media/speedups.svg)
+Where a crash-and-restart used to take about 13 ms, only about 0.7 ms of that was QNX itself: spawn 0.23 ms, loading 0.31 ms, teardown 0.10 ms, `name_attach` 0.02 ms. The rest was our own harness (about 9 ms) and the core dump (about 3 ms).
 
-Most of the time goes into restarting the crashed target. A default restart takes about 10 ms, but QNX's own share is only about 0.7 ms. The rest was our test harness and the core dump that QNX's `dumper` writes on every crash. `--fast` removes those:
+## How it works
 
-| Switch | What it changes |
-|---|---|
-| `-X` | Arms each shot through the PIO FIFO registers instead of a firmware call. |
-| `-F`: pincheck, poll | Skips pin setup the target has already done, and polls for the restarted target every 50 µs instead of backing off 1, 2, 4 ms. |
-| `-F`: nocore | No core dump for the target. A crash no longer waits for `dumper` to write 1.9 MB: 3.1 ms → 59 µs. |
-| `threads`, `overlap` | The quick search updates its model on 2 threads, overlapped with the restart. |
-| `cluster-static` (a build, not a switch) | A statically linked target skips the dynamic loader: restart 0.8 → 0.42 ms. |
+1. **Marker.** The program under test calls `rt_mark()` at the start of its risky code, which raises GPIO17 (pin 11).
+2. **Injector.** An 11-instruction program in the Pi 5's own I/O chip (RP1) watches that pin. After the programmed delay it fires the wake on GPIO23 (pin 16), inside the chip, so no wire is needed.
+3. **Shot.** The wake reaches the program as a QNX interrupt event. The program reports how the shot ended: OK, LOST, CORRUPT, or it crashes and is restarted.
+4. **Search.** Racetrack picks the next delay from the results so far. It does a coarse pass, then samples densely only near the borders.
 
-Every switch was checked against the edges: they stay within the target's own 0.6–1.2 µs run-to-run drift. All of them are **off by default**, so a plain run measures exactly as originally measured, and every result file records which were on. Data: [results/speed2/summary.md](results/speed2/summary.md).
+The injector lives in the RP1's **PIO** (programmable I/O): a tiny co-processor that drives pins with nanosecond timing, independent of the CPU. QNX had no driver for it, so we wrote one.
 
-### Hot standby
+### Two injectors
 
-With `-HH`, a second copy of the target waits ready. After a crash, Racetrack switches to it instead of restarting: **0.15 ms**, compared with **0.85 ms** for the fast restart (`-F`), with the same edges.
+| | V1: external | V2: on-board (default) |
+| --- | --- | --- |
+| Hardware | Raspberry Pi Debug Probe (RP2040) with our firmware, 3 wires | Nothing extra: the Pi 5's own RP1 |
+| Step | 8 ns | 5 ns |
+| Control | USB, about 1 ms round trip per command | Direct register write, about 1.7 µs per shot |
+| Role | Independent cross-check | Main tool |
 
-The default restart's ~10 ms is not a fair comparison: most of it is our harness and the core dump. QNX's own share of a restart is about 0.7 ms. A faster background mode (`-H`) exists, but it moves the CRASH→OK edge 2–3 µs, so it is opt-in and documented as such. Data: [results/hot-standby/summary.md](results/hot-standby/summary.md).
+Both find the same race window: in back-to-back sweeps their zone borders agree within 1 to 2 µs ([results/v2/summary.md](results/v2/summary.md)). V1's firmware is open source in [`firmware/injector/`](firmware/injector/).
 
-## Use only the library
+## QNX features used
 
-To test your own QNX program, you need only the marker library and the `racetrack` binary.
+The hackathon asks where the QNX-specific work is. These are the main places:
 
-1. Download `racetrack-marker-v1.0.1-qnx800-aarch64le.zip` from the [Releases](../../releases) page. It is self-contained: headers, the prebuilt static library, a short guide, a complete example, and the license.
-2. Mark the region to probe, and serve Racetrack:
+| QNX feature | Where | What it does here |
+| --- | --- | --- |
+| `InterruptAttachEvent` → pulse → `MsgReceive` | `src/common/rp1.c`, `src/libmarker/marker.c`, `src/cluster/cluster.c` | Delivers the hardware wake to the program as a message |
+| Message passing (`MsgSend`, `MsgReceive`, pulses, `name_attach`/`name_open`) | `src/libmarker/marker.c`, `src/racetrack/racetrack.c` | Outcome reports and control between racetrack and the program |
+| `_NTO_CHF_FIXED_PRIORITY` | `src/libmarker/marker.c` (`rt_channel_create()`) | Stops priority inheritance from lowering the program's priority mid-race |
+| Resource manager (`resmgr_attach`, `iofunc`) | `src/racetrack/device.c` (`/dev/racetrack`) | Start a test with `echo`, read results with `cat` |
+| slm (System Launch and Monitor) | `image/slm-racetrack.xml`, `racetrack -S` | Restarts a crashed program automatically |
+| `posix_spawn`, `RLIMIT_CORE` | `src/racetrack/racetrack.c` | Racetrack's own restart, with no core dump under `-F` |
+| Priority-inheritance mutex (`PTHREAD_PRIO_INHERIT`) | `src/targets/sensorlog/sensorlog.c` | sensorlog's control version |
+| Device memory and I/O privileges (`mmap_device_memory`, `ThreadCtl`) | `src/common/rp1.c`, `src/common/rp1_fw.c`, `src/common/inj_pio.c`, `src/libmarker/marker.c` | Reach the RP1's registers from user space |
+| tracelogger (`TraceEvent`, `traceprinter`) | `src/common/rt_trace.h`, `tools/trace-one-shot.sh` | Shows marker → buffer released → wake handler → crash on the kernel's own timeline |
+| Custom IFS from the Pi 5 BSP (build 738), `mkifs` | `image/racetrack.build`, `image/Makefile` | The boot image |
+| RP1 PIO driver through the RP1 firmware mailbox, MSI-X vector 0 | `src/common/rp1_fw.c`, `src/common/rp1_pio.c`, `src/common/inj_pio.c`, `image/racetrack.build` (`msix-rp1 -i 0,...`) | Our user-space driver for the RP1's PIO and GPIO interrupts |
 
-	```c
-	#include <racetrack/marker.h>
+No changes were made to the QNX kernel or drivers. Everything runs on stock QNX 8.0 and BSP 738; the only BSP change is one option in the image's startup script (`msix-rp1 -i 0`).
 
-	static void cycle(void *arg, rt_cycle_reply_t *r)
-	{
-	    r->t_marker = rt_mark();          /* the probed region starts */
-	    /* ...the code under test... */
-	    rt_mark_end();
-	    /* ...wait for the wake, check your data... */
-	    r->result = ok ? RT_OK : RT_CORRUPT;
-	}
+## Quick start
 
-	int main(void)
-	{
-	    rt_open(NULL);
-	    int chid = rt_channel_create();
-	    rt_service_attach(chid, "racetrack-myprog");
-	    return rt_serve(chid, cycle, NULL);
-	}
-	```
+You need a Raspberry Pi 5, a microSD card, a serial console cable (or network), and the files from the [latest release](../../releases/latest). No wires on the header: pins 11 and 16 just need to be left free.
 
-3. Build with QNX SDP 8.0, and run on the Pi as root:
+1. Copy the Pi 5 firmware files and `ifs-racetrack.bin` to the card, as described in [docs/setup.md](docs/setup.md).
+2. Boot the Pi. You get a `#` prompt.
+3. Run the self-test, then a test:
 
-	```sh
-	qcc -Vgcc_ntoaarch64le -O2 -Iinclude -o myprog myprog.c -Llib -lracetrack-marker
-	racetrack -P /path/myprog -I pio -A -s 0 -e 30000
-	```
+```sh
+racetrack -I pio -T                                   # self-test: SELFTEST PASS
+racetrack -m naive -I pio -A -s 0 -e 30000            # adaptive crash map, default settings
+racetrack -m naive -I pio -A --fast -Q -s 0 -e 30000  # quick map in about 40 ms
+```
 
-The Pi needs `racetrack`, and GPIO interrupts must reach user space. Our boot image has both, so it is the easy path; the `racetrack` binary is also on the Releases page. The full guide is in [marker/README.md](marker/README.md), and `example/pair.c` in the zip shows a complete target.
+Run `racetrack` with no arguments to list every option. The [setup guide](docs/setup.md) shows the expected output at each step, what each self-test failure means, and the optional external injector.
 
-## Build and run
+### Test your own program
 
-You need:
-- a Raspberry Pi 5 (we used the 8 GB model, revision d04171), a microSD card and a USB-UART console cable;
-- on a Linux or WSL2 host, QNX SDP 8.0 and the Raspberry Pi 5 BSP build 738, both from myQNX.
+```sh
+racetrack -P /path/to/your_program -I pio -A -s 0 -e 30000
+```
+
+Your program needs the marker library (next section).
+
+## Get only the library
+
+If you only want to make your own QNX program testable, you don't need to build this repo.
+
+1. Download `racetrack-marker-v1.0.1-qnx800-aarch64le.zip` from the [latest release](../../releases/latest). It holds the headers, a prebuilt static library, a working example with its Makefile, a short guide and the license.
+2. Build against it with the QNX SDP 8.0 toolchain, from inside the unzipped folder:
+
+```sh
+qcc -Vgcc_ntoaarch64le -O2 -Iinclude -o your_program your_program.c -Llib -lracetrack-marker
+```
+
+3. In your code:
+
+```c
+#include <racetrack/marker.h>
+
+static void cycle(void *arg, rt_cycle_reply_t *r)
+{
+    r->t_marker = rt_mark();   /* right before the risky code */
+    /* risky code: the wake may arrive anywhere in here */
+    rt_mark_end();
+    /* wait for the wake, check your data */
+    r->result = ok ? RT_OK : RT_CORRUPT;   /* tell racetrack how the shot ended */
+}
+
+int main(void)
+{
+    rt_open(NULL);                       /* once at startup */
+    int chid = rt_channel_create();
+    rt_service_attach(chid, "racetrack-your_program");
+    return rt_serve(chid, cycle, NULL);
+}
+```
+
+4. Run it on the Pi with `racetrack -P /path/to/your_program -I pio -A -s 0 -e 30000`.
+
+The Pi still needs the `racetrack` binary, and GPIO interrupts must reach user space. Our boot image has both, so it is the easy path. The full guide, including the pins it uses and common pitfalls, is in [marker/README.md](marker/README.md). To build the zip yourself: `make marker-zip`.
+
+## Build from source
+
+You need QNX SDP 8.0 (gcc 12.2.0) and the Raspberry Pi 5 BSP, build 738, both from [myQNX](https://www.qnx.com/account/). They're licensed by QNX and not included here. We built on Linux and WSL2.
 
 ```sh
 source ~/qnx800/qnxsdp-env.sh && unset NAME
 make                                         # programs and the marker library (qcc)
 make marker-zip                              # the library zip
 make -C image BSP_ROOT=~/bsp-rpi5-738        # the boot image: build/ifs-racetrack.bin
+make test-host                               # host tests
 ```
 
-Put `ifs-racetrack.bin` on the card, then boot. On the Pi's console:
+The build is reproducible: a fresh clone of `v1.0.1` gives byte-identical files to the release, so you can check them against `MD5SUMS`. Start from a fresh clone or run `make clean` first. Details are in [docs/reproducible-build.md](docs/reproducible-build.md).
 
-```sh
-racetrack -I pio -T                                                  # self-test: SELFTEST PASS
-racetrack -m naive -I pio -s 0 -e 30000 -t 1000 -r 5 -o naive.csv    # the race window
-racetrack -m fixed -I pio -s 0 -e 30000 -t 1000 -r 5 -o fixed.csv    # the fix: all OK
-racetrack -m naive -I pio -A --fast -s 0 -e 30000                    # map the edges fast
+Tested on a Raspberry Pi 5 8 GB, revision d04171.
+
+## Repository layout
+
+```
+src/racetrack/   the tool
+src/common/      RP1 GPIO and PIO driver, the PIO injector
+src/libmarker/   the marker library
+src/cluster/     test program: cluster stand-in, race-prone and control
+src/targets/     test program sensorlog: interrupt-fed buffer, race-prone and control
+src/pio_blink/   a standalone PIO demo
+marker/          marker library guide and example
+firmware/        V1 external injector firmware (RP2040)
+image/           QNX boot image build files and slm config
+model/           TLA+ model of the race
+test/            host tests
+tools/           analysis scripts
+results/         every measurement behind this README
+docs/            setup guide, reproducible build, design notes
 ```
 
-The step-by-step guide, with the expected output at each step, is [docs/setup.md](docs/setup.md). Every command in it was run on the Pi as written.
+## What we learned
 
-The build is reproducible: a release tag rebuilds into byte-identical files. See [docs/reproducible-build.md](docs/reproducible-build.md).
+- **Our instrument was never the limit.** sensorlog's borders are sharp to a few nanoseconds, so the cluster's fuzzy borders are real behaviour of that race.
+- **Measure before optimizing.** A crash-and-restart first took about 13 ms, but only about 0.7 ms of that was QNX.
+- **The tool can disturb the race.** Starting a hot standby in the background widened the crash window by about 2 to 3 µs. That's why every speed-up is opt-in and checked against a normal run.
+- **A clean result needs a control.** A known-good version staying clean is what makes the CRASH zone believable.
+- **QNX details matter in real-time code.** Priority inheritance on `MsgSend` can quietly lower a real-time receiver's priority unless its channel uses `_NTO_CHF_FIXED_PRIORITY`.
 
-## Evidence of QNX use
+A TLA+ model, checked with TLC, finds both failures (LOST and CRASH) in the race-prone cluster and none in the control. It also explains the fuzzy border: the wake handler reads "am I asleep?" and then draws as two separate steps ([docs/model.md](docs/model.md)).
 
-| QNX feature | Where |
-|---|---|
-| Interrupt delivered as an event (`InterruptAttachEvent`, `InterruptUnmask`) | `src/common/rp1.c`, `src/libmarker/marker.c` |
-| Pulses and native message passing (`MsgReceive`, `MsgSend`, `ChannelCreate`) | `src/cluster/cluster.c`, `src/libmarker/marker.c`, `src/racetrack/racetrack.c` |
-| Name service (`name_attach`, `name_open`, `dispatch_create_channel`) | `src/libmarker/marker.c`, `src/racetrack/racetrack.c` |
-| Resource manager: `/dev/racetrack` (`resmgr_attach`, `iofunc`) | `src/racetrack/device.c` |
-| Process restart under System Launch and Monitor (`slm`) | `image/slm-racetrack.xml`, `racetrack -S` |
-| Device memory (`mmap_device_memory`) | `src/common/rp1.c`, `src/common/rp1_fw.c`, `src/common/inj_pio.c` |
-| I/O privileges (`ThreadCtl(_NTO_TCTL_IO)`) | `src/libmarker/marker.c`, `src/racetrack/racetrack.c`, `src/cluster/cluster.c` |
-| RP1 PIO driver through the firmware mailbox | `src/common/rp1_fw.c`, `src/common/rp1_pio.c`, `src/pio_blink/pio_blink.c` |
-| Priority inheritance (`PTHREAD_PRIO_INHERIT`), the `sensorlog` fix | `src/targets/sensorlog/sensorlog.c` |
-| Real-time priorities and `ClockCycles` timing | `src/cluster/cluster.c`, `src/racetrack/racetrack.c` |
-| Process spawn and core-dump control (`posix_spawn`, `RLIMIT_CORE`) | `src/racetrack/racetrack.c` |
-| Kernel event tracing (`TraceEvent`, `tracelogger`, `traceprinter`) | `src/common/rt_trace.h`, `tools/trace-one-shot.sh` |
-| Custom boot image (IFS buildfile, `mkifs`) | `image/racetrack.build`, `image/Makefile` |
-| BSP fix: RP1 MSI-X vector 0 unmasked, so GPIO interrupts reach user space | `image/racetrack.build` (`msix-rp1 -i 0,...`) |
+### Running QNX on a Pi 5: notes for others
 
-Every result file starts with `# racetrack <version> <command line>`. For example, `# racetrack v1.0.1 racetrack -m naive -I pio -s 0 -e 30000 -t 1000 -r 5 -o naive.csv` comes from QNX 8.0 on the Pi 5.
-
-## Repository
-
-| Path | Contents |
-|---|---|
-| `src/` | `racetrack`, the demo targets, the marker library, the RP1 and PIO code |
-| `marker/` | The library's guide and example, packaged by `make marker-zip` |
-| `image/` | The IFS buildfile and `slm` config |
-| `firmware/injector/` | The optional Pico injector firmware |
-| `model/` | A TLA+ model of the race: the naive version breaks `NoCrash`, the fixed one passes ([docs/model.md](docs/model.md)) |
-| `results/` | Every measurement behind the numbers above, as CSV and summaries |
-| `docs/` | Setup guide, design decisions, reproducible build |
-| `test/`, `tools/` | Host tests (`make test-host`) and result scripts |
+- The quick-start image hung after BL31 on our Pi 5. Building the IFS from BSP 738 and loading it at `kernel_address=0x80000` fixed it.
+- RP1 GPIO interrupts need MSI-X vector 0 unmasked, and the program must set edge mode itself, because the RP1 driver only does that for devices it knows.
+- Handing a pin to the PIO through the RP1 firmware clears that pin's interrupt-enable bit. Racetrack turns it back on.
+- Wi-Fi needs `io-sock -m fdt`.
+- The WSL build fails unless `NAME` is unset.
 
 ## Team
 
-- **[bottom-seal](https://github.com/bottom-seal)**: *[role]*
-- **[d11nn](https://github.com/d11nn)**: *[contribution]*
-- **[77noora](https://github.com/77noora)**: *[contribution]*
-- **[alin080417-maker](https://github.com/alin080417-maker)**: *[contribution]*
+We built Racetrack together as a team of four. We made every design decision together, from moving the injector onto the Pi's own PIO to keeping every speed-up opt-in, and shared the hardware bring-up, testing and write-up.
+
+[@bottom-seal](https://github.com/bottom-seal) \
+[@d11nn](https://github.com/d11nn) \
+[@77noora](https://github.com/77noora) \
+[@alin080417-maker](https://github.com/alin080417-maker)
+
+### How we used AI
+
+Code, firmware, the model and the docs were written with Claude Code, directed and checked by the team. Every number in this README was measured on the real Pi and is stored in `results/`. Formal claims come from the TLC model checker, not from the AI.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)

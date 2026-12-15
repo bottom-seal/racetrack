@@ -95,6 +95,37 @@ Limits: the 10-90 % width comes from a 9-point grid and is rough (off by up to 7
 zone narrower than the coarse step is only found if a bisection probe lands in it; a band wider than
 +-`-t` is clipped (the summary says so: rerun with a larger `-t`).
 
+## Optimizations and their side effects
+
+The defaults are faithful: with no option below, racetrack runs as the un-optimized original. Every
+speed-up is opt-in and switchable: `-X`, `-W`, `-F`, `-Q` and `-c` as before; `-O name,...` turns single
+items on; `--fast` is the preset (`-X` with `-I pio`, `-F`, `-O threads,overlap`, and `-W` = last delay
++ 50 us rounded up to 100 us unless `-W` is given; not with `-S`); `-Z name,...` turns items off again
+after all of these. `-Q` is not in the preset: it trades precision for speed. Hot standby (`-HH`, `-H`)
+is a separate choice, like `-X` and `-W`: not an `-O`/`-Z` name and never part of `--fast`; the header
+lists it as `hot-standby(safe)` (`-HH`) or `hot-standby(background)` (`-H`), else under off. Every result file (the CSV
+and the `-J` summary) and the console start with two lines that record the switches:
+
+    # racetrack <git describe> <full argv>
+    # optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads | off: hot-standby
+
+The tools in `tools/` skip lines starting with `#` (checked by `tools/csv-header-test.sh`).
+
+Pi numbers from `results/speed2/summary.md` and the runs after it.
+
+| Option | Default | What it saves (Pi) | Side effect | How to switch |
+|---|---|---|---|---|
+| `-X` direct PIO FIFO | off | host work per shot down to 1.7 us | none measured; falls back to the firmware if the self-test fails | `-X`; `--fast` (with `-I pio`) |
+| `-W us` wake timeout | 20 ms | LOST cycle 1063 -> 162 us (`-W 100`) | up to 2000 us the cluster polls (spins a core up to `-W` per LOST cycle); must be >= last delay + 50 us | `-W us`; `--fast` sets it if not given |
+| `pincheck` (`-F`) | off | gpio-rp1 5.0 ms -> ~20 us per restart | assumes the pins are already set up correctly (falls back to gpio-rp1 if not); the reported restart is not the original one (labelled `-F`) | `-F`, `-O pincheck`, `--fast`; `-Z pincheck` |
+| `poll` (`-F`) | off | name_open() wait 4.1 ms -> ~25-40 us | racetrack spins one core while it waits | `-F`, `-O poll`, `--fast`; `-Z poll` |
+| `nocore` (`-F`) | off | crash detection 3.1 ms -> 59 us | no core file for debugging a target crash | `-F`, `-O nocore`, `--fast`; `-Z nocore` |
+| `-Q` quick search | off | 47 shots vs ~333-453 (`-A`) | wider error bars (+-0.3-2 us vs +-0.1 us), may report PLATEAU ranges | `-A -Q` |
+| `overlap` (`-Q`) | off | hides ~8-10 ms of search per quick search | the model learns a crash's cost one shot later; CPU busy during restarts | `-O overlap`, `--fast`; `-Z overlap` |
+| `threads` (`-Q`) | off | model 35 -> 26 ms | a second core spins up to 50 us per hand-off; restarts +20-40 us on average. Results identical to one thread (host test, 200 seeded searches) | `-O threads`, `--fast`; `-Z threads` |
+| cluster-static | off | restart 0.8 -> 0.42 ms | a different binary from the normal build (287 KB) | `-c /usr/bin/cluster-static` |
+| hot standby | off | after a crash a failover of 0.14-0.22 ms instead of a restart (~0.8 ms with `-F`, ~9.9 ms without) | `-HH` (safe, recommended): none measured on the borders, the next standby is waited for before the next shot (failover avg ~217 us). `-H` (background): the next standby's spawn overlaps the shots and moves the CRASH->OK border ~2-3 us later (failover avg ~140 us). Both keep a second process (and its RP1 mapping) running; a `-P` target needs this marker library (`results/hot-standby`) | `-HH`, `-H`; not in `--fast`, not with `-S`, `-d`, `-D` |
+
 ## Plan and fallback
 
 1. Racetrack core + Pico backend, end to end, with a first race-window plot. **Guaranteed submission.**
@@ -139,3 +170,144 @@ set to `SCHED_FIFO` 20, ran each `RT_CYCLE` at racetrack's priority 15, and any 
 (for example the USB serial driver) could preempt it inside the race window. The cluster's channel is
 therefore created with `_NTO_CHF_FIXED_PRIORITY` (`ChannelCreate()`), which keeps the receiver at its own
 priority, and handed to `name_attach()` through `dispatch_create_channel()`.
+
+## V3: any QNX program
+
+Status: built and host-tested (2026-12-15), not yet run on the Pi.
+
+Racetrack is no longer tied to the cluster. A program becomes a target by linking the marker
+library `libracetrack-marker.a` (`src/libmarker/`, header `racetrack/marker.h`). The library holds
+the GPIO17 marker, the wake interrupt on GPIO23 (PIO injector) or GPIO27 (external probe), the status
+LED and the service racetrack talks to. The register code stays in `src/common/rp1.c`, which the
+library contains, so racetrack and the targets share it. The cluster uses the library too.
+
+How to adopt it: mark the code region to probe, take the wake as a pulse on your own channel, and
+return an outcome for each cycle.
+
+```c
+#include <racetrack/marker.h>               /* link: -lracetrack-marker; run as root */
+
+static void cycle(void *arg, rt_cycle_reply_t *r)
+{
+    r->t_marker = rt_mark();                /* GPIO17 high: the probed region starts */
+    do_the_racy_work();                     /* the wake comes some us after the marker */
+    rt_mark_end();
+    r->result = check_my_data() ? RT_OK : RT_CORRUPT;
+}
+int main(void)
+{
+    rt_open(NULL);                          /* pins, RP1 registers, wake pin 23 (or $RACETRACK_WAKE_PIN) */
+    int chid = rt_channel_create();         /* _NTO_CHF_FIXED_PRIORITY: see "server runs at its client's priority" */
+    rt_wake_attach_pulse(chid, 20, RT_PULSE_WAKE);   /* the kernel queues each wake as a pulse */
+    rt_service_attach(chid, "racetrack-myprog");
+    return rt_serve(chid, cycle, NULL);     /* racetrack -P /path/myprog -I pio ... */
+}
+```
+
+A program that takes the wake in its own interrupt thread instead uses `rt_wake_attach_event()` with
+`SIGEV_INTR` and `InterruptWait()`. The interrupt is shared by all of GPIO bank 0, so each interrupt is
+checked: `rt_wake_is_mine()`, then `rt_wake_ack()` ... `rt_wake_unmask()`, or `rt_wake_skip()` if it is
+another pin's (`rt_wake_take()` does all of it).
+
+**Protocol** (`racetrack/marker_proto.h`, plain C, host-tested by `make test-host`): racetrack sends
+`RT_CYCLE` to the target's `name_attach()` service; the reply carries the outcome and the marker and
+wake times (`ClockCycles()`). Outcomes are class numbers that only grow: OK 0, LOST 1, NOWAKE 2,
+CRASH 3 (racetrack's own: the MsgSend failed because the process died), CORRUPT 4. racetrack prints
+them by name, the CSV `result` column carries the name, and `-A` (and `-Q`, whose cost model starts
+CORRUPT at OK's cost and then uses the measured mean per class) treats each as its own class.
+Progress lines always show OK LOST NOWAKE CRASH as before; later classes only when they occur.
+
+**Generic target mode:** `racetrack -P /path/prog [-N service] [-m mode] <injector and sweep options>
+[-- prog args]` spawns the program with `-m mode` and `-W us` (if given) and the args after `--`, sets
+`RACETRACK_WAKE_PIN` (23 with `-I pio`, 27 with `-i`), connects to `racetrack-<prog>` (or `-N`; it passes the name to the program as `RACETRACK_SERVICE`), and
+respawns it after a crash. `-S -N service` connects to a target that slm runs instead
+(`image/slm-racetrack.xml`: `sensorlog-naive`, `sensorlog-fixed`). Without `-P`/`-N` racetrack drives
+the cluster exactly as before.
+
+### The second target: sensorlog
+
+`src/targets/sensorlog/` has a different race from the cluster's use-after-unmap: a sensor logger with
+a double buffer. The wake is the sensor's "sample ready" interrupt; an interrupt thread (priority 30)
+writes the sample (16 words: sequence number, data, checksum) into `buf[fill]`. Each cycle the main
+thread (priority 20) publishes:
+
+| after the marker | main thread | a sample written now (naive) |
+|---|---|---|
+| 0 .. a | acquire | lands in `buf[fill]` before the publish: copied whole, **OK** |
+| a | `pub = fill` | |
+| a .. a+b | copy `buf[pub]`, one word every b/15 | goes into the buffer being copied: torn copy, **CORRUPT** |
+| a+b .. a+b+c | flush the copy (log write) | goes into `buf[pub]`, already copied and never read again: **LOST** |
+| a+b+c | `fill = !pub` (swap), marker low | |
+| later | wait for the sample, publish again | lands in the new buffer, published: **OK** |
+
+The verdict comes from the data, not from a crash: a copy that is neither empty nor the cycle's intact
+sample is CORRUPT; a sample published other than exactly once is LOST; no sample within `-W` is NOWAKE.
+
+Predicted window with the defaults (`-a 5 -b 10 -c 5`), in the time from the marker to the interrupt
+thread's write (racetrack's `pi_delay_ns`): OK below 5 us, CORRUPT 5-15 us, LOST 15-20 us, OK from
+20 us. In injector delay the same borders come earlier by the interrupt latency (`pi_delay_ns -
+delay_ns` of the same shots). `test/sensorlog_test.c` checks this table against a step model of the
+code and that every torn copy is detected.
+
+**fixed** (`-m fixed`): the publish (from `pub = fill` to the swap) and each sample write hold one
+mutex with `PTHREAD_PRIO_INHERIT`. A sample that comes during the publish waits for the swap and goes
+into the new buffer, and while it waits its priority 30 is lent to the main thread, so the wait is
+the rest of the publish and nothing at 21-29 can stretch it. Every delay is OK. It is a different
+QNX fix from the cluster's (interrupt as a queued pulse): there the event must not be lost, here
+the data must not be shared unprotected.
+
+## Hot standby (`racetrack -HH` / `-H`, opt-in, off by default)
+
+Started as an experiment (`results/hot-standby/summary.md`), merged as a switch: `-HH` is the safe
+mode (waits for the next standby before the next shot), `-H` the faster one that shifts the race (see
+the table above).
+
+Question: how much of the ~10 ms between a crash and the next served cycle is process start and
+setup, and how much is left if a second cluster is already started? A naive crash costs: crash
+detection (MsgSend fails), process creation and loading, `rt_open()` (I/O privileges, RP1 mapping,
+three `gpio-rp1` runs through `system()`), interrupt attach, `name_attach()`, racetrack's `name_open()`
+retry loop.
+
+With `-H` racetrack keeps a standby instance beside the active one:
+
+- **Spawned as a standby** (`RACETRACK_STANDBY=1`): it does its whole setup (process, `ThreadCtl`, RP1
+  mapping, channel, threads, `name_attach()`), but leaves alone what the active instance owns:
+  the pins (no `gpio-rp1`, which would drive the marker and LED low under it), the GIC edge
+  configuration, the LED (`rt_led()` only remembers) and the wake interrupt.
+- **Why no interrupt in the standby:** GIC 160 is one level for all of GPIO bank 0. With
+  `InterruptAttachEvent()` each attacher gets each interrupt and the level stays masked until every
+  attacher has unmasked; and whoever acknowledges the latched edge first takes it from the others. A
+  second attacher would change the race being measured. The library defers the attach to activation:
+  a `SIGEV_INTR` attach (naive cluster, sensorlog) blocks its own thread until then, because the
+  thread that waits must be the one that attaches; a pulse (fixed cluster) is attached by the thread
+  that receives the activation.
+- **Own names:** every instance gets `<service>-h<n>`. A new instance never has to take over a name
+  that a dying process still holds, and racetrack never connects to a dying one by mistake.
+- **Ready means connected:** racetrack's helper thread (priority 10, below racetrack's 15) spawns the
+  standby and polls `name_open()` every 250 us; the name exists only after the setup, and the
+  connect is answered by the standby's own `MsgReceive()` loop.
+- **Failover:** the MsgSend of the crashed shot fails; racetrack collects the dead process
+  (`waitpid`), because its interrupt attachment goes with it and may still hold the level masked (the
+  naive cluster dies between `InterruptWait()` and `InterruptUnmask()`; `_NTO_INTR_FLAGS_TRK_MSK`
+  undoes its masks at detach; cold restarts rely on the same). Then `RT_ACTIVATE` over the
+  connection opened beforehand: the standby attaches the interrupt and replies. Only then the helper
+  spawns the next standby, in the background while the sweep goes on.
+- **Fallbacks:** no standby ready yet: wait for it (counted as "not ready in time"); none comes up or
+  the activation fails: a cold start under the next name (counted).
+
+- **`-HH` vs `-H`:** after a failover `-HH` waits until the helper has the next standby ready before
+  the next shot; `-H` goes on at once, and the spawn on another core slows the cluster's teardown
+  enough to move the CRASH->OK border ~2-3 us later (E3).
+- **With the other switches:** `-F` nocore and pincheck apply to every spawn, standbys included
+  (one spawn at a time, so the process-wide RLIMIT_CORE switch is never raced); a standby skips the
+  pin setup anyway, and activation drives the marker low (the crashed instance left it high). A
+  failover is not part of the restart breakdown; its parts are in the `hot standby` block. With
+  `-Q` `overlap` the failover runs in the restarter thread like a restart: only that thread touches
+  the cluster until the next shot waits for it, the standby state is under a lock, and `-HH`'s wait is
+  part of what the next shot waits for.
+
+Output: the usual `restart (hot standby) n: min avg max` line (crash seen -> standby armed, the same
+end point as a cold restart's "connected"), and a `hot standby:` block with failovers, not-ready
+count, cold starts, the reap and activate parts, and the background respawn time; all also in `-J`.
+A `-P` target needs this marker library and must not wait for its `SIGEV_INTR` thread's
+attach before `rt_service_attach()` while `rt_is_standby()` (the cluster and sensorlog do so).

@@ -1,0 +1,24 @@
+border            adaptive (ns)      sweep probit fit (ns)          diff   limit  verdict
+LOST   -> CRASH     8792 +- 271        8566 +- 120   (sigma  1048)     226     593  AGREE
+    probit fit: chi2/df 0.9 within 3 sigma
+CRASH  -> OK       22868 +- 1838      21808 +- 74    (sigma   399)    1060    3679  AGREE
+    probit fit: chi2/df 1.6 within 3 sigma
+onset (20 % right class)  quick (ns)      sweep, monotone fit (ns)   diff   limit  verdict   first raw delay >= 20 % (Wilson 95 %)
+LOST   -> CRASH     8255 +- 392        7625 +- 114                   630     816  AGREE     7750 ns: 3/10 (11-60 %)
+CRASH  -> OK       21324 +- 1066      21375 +- 139                   -51    2150  AGREE     21500 ns: 4/10 (17-69 %)
+border            adaptive (ns)      sweep probit fit (ns)          diff   limit  verdict
+LOST   -> CRASH     8791 +- 270        8566 +- 120   (sigma  1048)     225     591  AGREE
+    probit fit: chi2/df 0.9 within 3 sigma
+CRASH  -> OK       22071 +- 1727      21808 +- 74    (sigma   399)     263    3457  AGREE
+    probit fit: chi2/df 1.6 within 3 sigma
+onset (20 % right class)  quick (ns)      sweep, monotone fit (ns)   diff   limit  verdict   first raw delay >= 20 % (Wilson 95 %)
+LOST   -> CRASH     8257 +- 391        7625 +- 114                   632     815  AGREE     7750 ns: 3/10 (11-60 %)
+CRASH  -> OK       20678 +- 1030      21375 +- 139                  -697    2079  AGREE     21500 ns: 4/10 (17-69 %)
+border            adaptive (ns)      sweep probit fit (ns)          diff   limit  verdict
+LOST   -> CRASH     8792 +- 271        8566 +- 120   (sigma  1048)     226     593  AGREE
+    probit fit: chi2/df 0.9 within 3 sigma
+CRASH  -> OK       22658 +- 2169      21808 +- 74    (sigma   399)     850    4341  AGREE
+    probit fit: chi2/df 1.6 within 3 sigma
+onset (20 % right class)  quick (ns)      sweep, monotone fit (ns)   diff   limit  verdict   first raw delay >= 20 % (Wilson 95 %)
+LOST   -> CRASH     8255 +- 392        7625 +- 114                   630     816  AGREE     7750 ns: 3/10 (11-60 %)
+CRASH  -> OK       20808 +- 1243      21375 +- 139                  -567    2502  AGREE     21500 ns: 4/10 (17-69 %)

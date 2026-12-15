@@ -1,0 +1,23 @@
+racetrack -A -Q, mode naive, injector pio
+quick search 0..30000 ns: coarse step 3000 ns x1, 18 placement shots per edge
+zones (edges at the 50 % points):
+  LOST            0 ..      8791 ns
+  CRASH        8791 ..     22071 ns
+  OK          22071 ..     30000 ns
+transitions:
+  LOST -> CRASH: 50 % at 8791 +- 270 ns, 10-90 % width 642 ns (8463 .. 9105), bisect bracket 6000 .. 9000, grid 191 ns
+    onset (20 % CRASH) at 8257 +- 391 ns; plateau check: p = 0.04
+  CRASH -> OK: 50 % at 22071 +- 1727 ns, 10-90 % width 3773 ns (20674 .. 24447), bisect bracket 21000 .. 24000, grid 191 ns
+    onset (20 % OK) at 20678 +- 1030 ns; plateau check: p = 0.28
+    PLATEAU: OK stays ~69 % from ~21310 to ~25070 ns, so the 50 % point is only known to lie in 18617 .. 25525 ns (the +- above is a quarter of that)
+shots: 47 (coarse 11, bisect 0, band 36) in 0.4 s
+uniform sweep at 50 ns x18: 10818 shots, 230.2x the adaptive search
+time: 377.4 ms wall
+  arm              0.0 ms    0.0 %  n   47  avg      0.3 us  max      1.1 us
+  cycle           75.9 ms   20.1 %  n   47  avg   1615.3 us  max   3510.6 us
+  completion       0.1 ms    0.0 %  n   47  avg      1.6 us  max      4.2 us
+  restart        162.2 ms   43.0 %  n   16  avg  10138.4 us  max  10861.2 us
+    cycle OK           1.2 ms  n   17  avg     69.9 us
+    cycle LOST        23.3 ms  n   14  avg   1666.5 us
+    cycle CRASH       51.4 ms  n   16  avg   3212.6 us
+  other          139.2 ms   36.9 %  (search logic, CSV, log lines)

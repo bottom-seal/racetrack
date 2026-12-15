@@ -84,7 +84,7 @@ static void *sweep_worker(void *arg)
     (void)arg;
     struct counts total = { 0 };
     if (run_sweep(&sweep_opts, record_shot, NULL, &total, NULL) == -1)
-        fprintf(stderr, "racetrack: sweep not run, the cluster did not start\n");
+        fprintf(stderr, "racetrack: sweep not run, the %s did not start\n", sweep_opts.label);
     pthread_mutex_lock(&st.lock);
     st.running = 0;
     pthread_mutex_unlock(&st.lock);
@@ -207,7 +207,8 @@ static void put(struct text *t, const char *fmt, ...)
 static void put_results(struct text *t, const int *result)
 {
     for (int i = 0; i < SHOT_RESULTS; i++)
-        put(t, " %s %d", result_names[i], result[i]);
+        if (i < SHOT_ALWAYS_SHOWN || result[i])
+            put(t, " %s %d", rt_result_names[i], result[i]);
     put(t, "\n");
 }
 
@@ -313,7 +314,7 @@ int device_run(const struct options *o)
     static iofunc_attr_t attr;
 
     sweep_opts = *o;
-    st.mode = o->mode;
+    st.mode = mode_tag(o);
 
     dispatch_t *dpp = dispatch_create();
     if (dpp == NULL) {

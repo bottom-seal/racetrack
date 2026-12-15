@@ -14,6 +14,15 @@
       cluster-naive-demo is for the video only: cluster -D 1000 waits 1 s before it publishes its name
       and lights the GPIO22 LED, so each restart is visible. Pair it with racetrack -S -D 1000, which
       labels the output; its restart times then include the 1 s and are not real restart times.
+
+      cluster-naive-pio / cluster-fixed-pio take the wake on GPIO23 for the PIO injector inside RP1:
+        slm -V -R 600/min -s cluster-naive-pio /etc/slm-racetrack.xml &
+        racetrack -m naive -S -I pio ...
+
+      sensorlog-naive / sensorlog-fixed: the second target (src/targets/sensorlog), built on the
+      marker library; wake on GPIO23 (the library's default), service racetrack-sensorlog:
+        slm -V -R 600/min -s sensorlog-naive /etc/slm-racetrack.xml &
+        racetrack -S -N racetrack-sensorlog -m naive -I pio ...
     -->
     <SLM:component name="cluster-naive">
         <SLM:command>/usr/bin/cluster</SLM:command>
@@ -34,5 +43,32 @@
         <SLM:args>-m fixed -a 10 -b 10</SLM:args>
         <SLM:repair>restart</SLM:repair>
         <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-cluster</SLM:waitfor>
+    </SLM:component>
+    <SLM:component name="cluster-naive-pio">
+        <SLM:command>/usr/bin/cluster</SLM:command>
+        <SLM:args>-m naive -a 10 -b 10 -w 23</SLM:args>
+        <SLM:repair>restart</SLM:repair>
+        <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-cluster</SLM:waitfor>
+    </SLM:component>
+
+    <SLM:component name="cluster-fixed-pio">
+        <SLM:command>/usr/bin/cluster</SLM:command>
+        <SLM:args>-m fixed -a 10 -b 10 -w 23</SLM:args>
+        <SLM:repair>restart</SLM:repair>
+        <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-cluster</SLM:waitfor>
+    </SLM:component>
+
+    <SLM:component name="sensorlog-naive">
+        <SLM:command>/usr/bin/sensorlog</SLM:command>
+        <SLM:args>-m naive</SLM:args>
+        <SLM:repair>restart</SLM:repair>
+        <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-sensorlog</SLM:waitfor>
+    </SLM:component>
+
+    <SLM:component name="sensorlog-fixed">
+        <SLM:command>/usr/bin/sensorlog</SLM:command>
+        <SLM:args>-m fixed</SLM:args>
+        <SLM:repair>restart</SLM:repair>
+        <SLM:waitfor wait="pathname" polltime="10:5000">/dev/name/local/racetrack-sensorlog</SLM:waitfor>
     </SLM:component>
 </SLM:system>

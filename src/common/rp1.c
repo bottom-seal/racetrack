@@ -21,6 +21,7 @@
 #define RP1_IO_BANK0_PA 0x1f000d0000UL
 #define RP1_SYS_RIO0_PA 0x1f000e0000UL
 #define RP1_MSIX_PA     0x1f00108000UL
+#define RP1_PADS_BANK0_PA 0x1f000f0000UL  /* pads_bank0 at RP1 0x400f0000 */
 
 /* RP1 peripherals datasheet, atomic register access: +0x1000 XOR, +0x2000 SET, +0x3000 CLR. */
 #define RP1_SET 0x2000u
@@ -42,9 +43,19 @@
 /* sys_rio0: RIO_OUT at offset 0 drives the outputs of pins in RIO mode, RIO_IN at 0x8 reads every
  * pin's input level whatever its function (RP1 peripherals datasheet). */
 #define RIO_OUT 0x0u
+#define RIO_OE  0x4u
 #define RIO_IN  0x8u
 #define CTRL_FUNCSEL_MASK 0x1fu
+#define FUNCSEL_RIO       5u
 #define FUNCSEL_PIO       7u
+/* CTRL OUTOVER (13:12), OEOVER (15:14), INOVER (17:16): 0 = normal, as gpio-rp1 leaves them. */
+#define CTRL_OVERRIDES    0x3f000u
+/* pads_bank0: GPIOn at 4 + 4n; PDE bit 2, PUE bit 3, IE bit 6, OD (output disable) bit 7. */
+#define PAD(n)    (4u + 4u * (n))
+#define PAD_PDE   (1u << 2)
+#define PAD_PUE   (1u << 3)
+#define PAD_IE    (1u << 6)
+#define PAD_OD    (1u << 7)
 
 /* MSI-X vector config registers: MSIX_CFG(v) at 0x08 + 4v, bit 0 ENABLE, bit 2 IACK, bit 3 IACK_EN
  * (Linux drivers/mfd/rp1.c). BSP msix-rp1/main.c: MSI-X SET alias is +0x800. */
@@ -66,6 +77,7 @@
 
 static uintptr_t gpio, rio, msix;
 static uint64_t cycles_per_sec;
+static unsigned tool_runs;
 static unsigned wake_pin = RP1_PIN_WAKE;
 
 static uintptr_t map_regs(uint64_t pa, size_t len)
@@ -96,6 +108,7 @@ int rp1_open(void)
 
 static int run_tool(const char *cmd)
 {
+    tool_runs++;
     int rc = system(cmd);
     if (rc != 0)
         fprintf(stderr, "rp1: '%s' failed (%d)\n", cmd, rc);
@@ -147,6 +160,46 @@ int rp1_setup_marker(void)
     return run_tool("gpio-rp1 set 17 op pn dl");
 }
 
+unsigned rp1_tool_runs(void)
+{
+    return tool_runs;
+}
+
+/* Is pin as gpio-rp1 "set <pin> op pn" (output = 1) or "ip pu" (output = 0) leaves it? Only reads. */
+static int pin_is(uintptr_t pads, unsigned pin, int output, char *why, size_t size)
+{
+    uint32_t ctrl = in32(gpio + GPIO_CTRL(pin)), pad = in32(pads + PAD(pin));
+    int oe = (int)((in32(rio + RIO_OE) >> pin) & 1u);
+    uint32_t pulls = pad & (PAD_PUE | PAD_PDE);
+    int ok = (ctrl & CTRL_FUNCSEL_MASK) == FUNCSEL_RIO && (ctrl & CTRL_OVERRIDES) == 0 && oe == output &&
+             (output ? pulls == 0 && !(pad & PAD_OD) : pulls == PAD_PUE && (pad & PAD_IE));
+    if (!ok && why)
+        snprintf(why, size, "GPIO%u ctrl 0x%08x pad 0x%02x oe %d", pin, ctrl, pad, oe);
+    return ok;
+}
+
+int rp1_setup_pins_fast(int *skipped)
+{
+    char why[96] = "";
+    *skipped = 0;
+    uintptr_t pads = map_regs(RP1_PADS_BANK0_PA, 0x1000);
+    if (pads) {
+        int ok = pin_is(pads, RP1_PIN_MARKER, 1, why, sizeof why) && pin_is(pads, RP1_PIN_LED, 1, why, sizeof why) &&
+                 (wake_pin != RP1_PIN_WAKE || pin_is(pads, RP1_PIN_WAKE, 0, why, sizeof why));
+        munmap_device_memory((void *)pads, 0x1000);
+        if (ok) {
+            if (wake_pin != RP1_PIN_WAKE)
+                check_pio_wake_pin();
+            rp1_marker_set(0);  /* "dl": a crash during the marker leaves it high */
+            rp1_led_set(0);
+            *skipped = 1;
+            return 0;
+        }
+    }
+    fprintf(stderr, "rp1: -F: pins not set up yet (%s), running gpio-rp1\n", pads ? why : "no pads mapping");
+    return rp1_setup_pins();
+}
+
 int rp1_pin_level(unsigned pin)
 {
     if (!rio || pin > 27u)
@@ -183,6 +236,22 @@ void rp1_wake_irq_enable(void)
     /* With IACK_EN the vector sends one MSI per assertion, then waits for IACK (same value as msix-rp1). */
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_ENABLE | MSIX_CFG_IACK_EN);
     out32(msix + MSIX_SET + MSIX_CFG0, MSIX_CFG_IACK);
+}
+
+uint32_t rp1_gpio_ctrl(unsigned pin)
+{
+    if (!gpio && !(gpio = map_regs(RP1_IO_BANK0_PA, 0x4000)))
+        return 0;
+    return in32(gpio + GPIO_CTRL(pin));
+}
+
+int rp1_wake_edge_rearm(unsigned pin)
+{
+    if (!gpio && !(gpio = map_regs(RP1_IO_BANK0_PA, 0x4000)))
+        return -1;
+    out32(gpio + RP1_SET + GPIO_CTRL(pin), CTRL_IRQRESET);
+    out32(gpio + RP1_SET + GPIO_CTRL(pin), CTRL_IRQEN_FALLING);
+    return 0;
 }
 
 void rp1_wake_ack(void)

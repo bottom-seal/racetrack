@@ -43,10 +43,10 @@ We don't know what OS those clusters run, and we did not reproduce Ford's code. 
 ## Demo
 
 <p align="center">
-  <img src="docs/media/led-demo.gif" alt="LED demo: the race-prone cluster crashes and the LED blinks off on each crash; the control stays lit" width="560">
+  <img src="docs/media/led-demo.gif" alt="LED demo: the race-prone cluster crashes and the LED goes dark on each shot; the control stays lit" width="720">
 </p>
 
-The LED shows whether our test program (a stand-in for an instrument cluster) is alive. With the race-prone version, every shot inside the window crashes it, and it is restarted, so the LED blinks off (the demo slows each restart to 1 s so you can see it). With the control version, the LED stays lit through 90,300 shots across the whole 0 to 30 µs range.
+The LED shows whether our test program (a stand-in for an instrument cluster) is alive. With the race-prone version, every shot inside the window crashes it, and it is restarted, so the LED blinks off (the demo slows each restart to 1 s so you can see it). With the control version, the LED stays lit: 100 of 100 shots in the clip, and 90,300 shots across the whole 0 to 30 µs range in a longer run ([results/card-check/summary.md](results/card-check/summary.md)).
 
 ▶ **Full demo video:** [VIDEO_LINK](VIDEO_LINK)
 

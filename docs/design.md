@@ -95,6 +95,34 @@ Limits: the 10-90 % width comes from a 9-point grid and is rough (off by up to 7
 zone narrower than the coarse step is only found if a bisection probe lands in it; a band wider than
 +-`-t` is clipped (the summary says so: rerun with a larger `-t`).
 
+## Optimizations and their side effects
+
+The defaults are faithful: with no option below, racetrack runs as the un-optimized original. Every
+speed-up is opt-in and switchable: `-X`, `-W`, `-F`, `-Q` and `-c` as before; `-O name,...` turns single
+items on; `--fast` is the preset (`-X` with `-I pio`, `-F`, `-O threads,overlap`, and `-W` = last delay
++ 50 us rounded up to 100 us unless `-W` is given; not with `-S`); `-Z name,...` turns items off again
+after all of these. `-Q` is not in the preset: it trades precision for speed. Every result file (the CSV
+and the `-J` summary) and the console start with two lines that record the switches:
+
+    # racetrack <git describe> <full argv>
+    # optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads | off: none
+
+The tools in `tools/` skip lines starting with `#` (checked by `tools/csv-header-test.sh`).
+
+Pi numbers from `results/speed2/summary.md` and the runs after it.
+
+| Option | Default | What it saves (Pi) | Side effect | How to switch |
+|---|---|---|---|---|
+| `-X` direct PIO FIFO | off | host work per shot down to 1.7 us | none measured; falls back to the firmware if the self-test fails | `-X`; `--fast` (with `-I pio`) |
+| `-W us` wake timeout | 20 ms | LOST cycle 1063 -> 162 us (`-W 100`) | up to 2000 us the cluster polls (spins a core up to `-W` per LOST cycle); must be >= last delay + 50 us | `-W us`; `--fast` sets it if not given |
+| `pincheck` (`-F`) | off | gpio-rp1 5.0 ms -> ~20 us per restart | assumes the pins are already set up correctly (falls back to gpio-rp1 if not); the reported restart is not the original one (labelled `-F`) | `-F`, `-O pincheck`, `--fast`; `-Z pincheck` |
+| `poll` (`-F`) | off | name_open() wait 4.1 ms -> ~25-40 us | racetrack spins one core while it waits | `-F`, `-O poll`, `--fast`; `-Z poll` |
+| `nocore` (`-F`) | off | crash detection 3.1 ms -> 59 us | no core file for debugging a target crash | `-F`, `-O nocore`, `--fast`; `-Z nocore` |
+| `-Q` quick search | off | 47 shots vs ~333-453 (`-A`) | wider error bars (+-0.3-2 us vs +-0.1 us), may report PLATEAU ranges | `-A -Q` |
+| `overlap` (`-Q`) | off | hides ~8-10 ms of search per quick search | the model learns a crash's cost one shot later; CPU busy during restarts | `-O overlap`, `--fast`; `-Z overlap` |
+| `threads` (`-Q`) | off | model 35 -> 26 ms | a second core spins up to 50 us per hand-off; restarts +20-40 us on average. Results identical to one thread (host test, 200 seeded searches) | `-O threads`, `--fast`; `-Z threads` |
+| cluster-static | off | restart 0.8 -> 0.42 ms | a different binary from the normal build (287 KB) | `-c /usr/bin/cluster-static` |
+
 ## Plan and fallback
 
 1. Racetrack core + Pico backend, end to end, with a first race-window plot. **Guaranteed submission.**

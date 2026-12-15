@@ -42,7 +42,8 @@
  * not visit the cells once per candidate: a shot's B probability is linear in the two Phi values of
  * its cell, Phi((x - m1) / s) and Phi((x - m2) / s), so every sum the placement needs (mass, mass x
  * d and mass x d^2 of the outcome B, for each target crossing and for "plateau") is a sum over the
- * 48 x 5 (m, s) pairs of Phi times that pair's share of the cells. One pass over the cells (bins())
+ * 48 x 5 (m, s) pairs of Phi times that pair's share of the cells. One pass over the cells (bins(),
+ * only the sums the step needs)
  * fills the 240 shares; each candidate then costs 240 x 8 multiply-adds instead of a pass over up
  * to 28440 cells, on one thread (no helper threads, so no hand-offs between shots). Same quantities
  * as summing cell by cell, rounded differently: the gains differ in the last bits, so on a near-tie
@@ -104,8 +105,13 @@ static const int qk_target[] = { Q20, Q50, Q80 };   /* what the placement tries 
 #define QK_TARGETS (int)(sizeof qk_target / sizeof qk_target[0])
 
 /* What bins() sums per (m, s) pair, each weighted by the cell's mass and its share of that pair:
- * mass, mass of plateau cells, mass x d and mass x d^2 for each target (d = x - mean). */
-enum { B_W, B_PLAT, B_D1, B_D2 = B_D1 + QK_TARGETS, B_N = B_D2 + QK_TARGETS };
+ * mass of plateau cells, mass, mass x d and mass x d^2 for each target (d = x - mean). A step needs
+ * only a range of them: a plateau question [B_PLAT, B_W], a variance step [B_W, B_N). */
+enum { B_PLAT, B_W, B_D1, B_D2 = B_D1 + QK_TARGETS, B_N = B_D2 + QK_TARGETS };
+#define B_ASK_LO B_PLAT
+#define B_ASK_HI B_D1
+#define B_VAR_LO B_W
+#define B_VAR_HI B_N
 
 /* The posterior on the grid: cell k has steps at m[i1] <= m[i2] (i1 == i2: one probit step),
  * s = qk_sigma[js], h = qk_h[jh] (the B share between the steps), crossing delays x[q][k] and
@@ -310,41 +316,57 @@ static void refresh(struct post *g)
  *     p = l/2 + (1 - l) (h t[k1] + (1 - h) t[k2]),   t = Phi((x - m) / s),
  * so for any per-cell value u:  sum_k w u p = l/2 sum_k w u + (1 - l) sum_b t[b] bin_u[b],  where
  * bin_u[b] = sum of w u h over the cells with k1 == b plus w u (1 - h) over those with k2 == b. */
-static void bins(struct post *g)
+/* Adds cell k (mass w) to the bins and to tot[], the sums u lo .. hi-1 only; d = x - ref. */
+static inline void bin_add(struct post *g, int k, double w, const double ref[QK_TARGETS], double tot[B_N], int lo,
+                           int hi)
 {
-    memset(g->bin, 0, sizeof g->bin);
-    memset(g->tot, 0, sizeof g->tot);
-    for (int k = 0; k < g->n; k++) {
-        double w = g->w[k], u[B_N];
-        if (w == 0)
-            continue;
-        u[B_W] = w;
-        u[B_PLAT] = g->plateau[k] ? w : 0;
+    double u[B_N];
+    u[B_PLAT] = g->plateau[k] ? w : 0;
+    u[B_W] = w;
+    if (hi > B_D1)
         for (int t = 0; t < QK_TARGETS; t++) {
-            double d = g->x[qk_target[t]][k] - g->mean[qk_target[t]];
+            double d = g->x[qk_target[t]][k] - ref[t];
             u[B_D1 + t] = w * d;
             u[B_D2 + t] = w * d * d;
         }
-        double h1 = g->h[k], h2 = 1 - g->h[k];
-        double *b1 = g->bin[g->k1[k]], *b2 = g->bin[g->k2[k]];
-        for (int j = 0; j < B_N; j++) {
-            g->tot[j] += u[j];
-            b1[j] += h1 * u[j];
-        }
-        if (h2 != 0)  /* one step: k2 == k1 and h 1 */
-            for (int j = 0; j < B_N; j++)
-                b2[j] += h2 * u[j];
+    double h1 = g->h[k], h2 = 1 - g->h[k];
+    double *b1 = g->bin[g->k1[k]], *b2 = g->bin[g->k2[k]];
+    for (int j = lo; j < hi; j++) {
+        tot[j] += u[j];
+        b1[j] += h1 * u[j];
     }
+    if (h2 != 0)  /* one step: k2 == k1 and h 1 */
+        for (int j = lo; j < hi; j++)
+            b2[j] += h2 * u[j];
 }
 
-/* sum_k w u p for every u of bins(), at the delay whose Phi values are t. */
-static void b_sums(const struct post *g, const double t[QK_MS], double out[B_N])
+/* The bins for a plateau question (ask) or a variance step. */
+static void bins(struct post *g, int ask)
+{
+    double tot[B_N] = { 0 }, ref[QK_TARGETS];
+    for (int t = 0; t < QK_TARGETS; t++)
+        ref[t] = g->mean[qk_target[t]];
+    memset(g->bin, 0, sizeof g->bin);
+    for (int k = 0; k < g->n; k++) {
+        double w = g->w[k];
+        if (w == 0)
+            continue;
+        if (ask)
+            bin_add(g, k, w, ref, tot, B_ASK_LO, B_ASK_HI);
+        else
+            bin_add(g, k, w, ref, tot, B_VAR_LO, B_VAR_HI);
+    }
+    memcpy(g->tot, tot, sizeof tot);
+}
+
+/* sum_k w u p for the u lo .. hi-1 of bins(), at the delay whose Phi values are t. */
+static void b_sums(const struct post *g, const double t[QK_MS], int lo, int hi, double out[B_N])
 {
     double acc[B_N] = { 0 };
     for (int b = 0; b < QK_MS; b++)
-        for (int j = 0; j < B_N; j++)
+        for (int j = lo; j < hi; j++)
             acc[j] += t[b] * g->bin[b][j];
-    for (int j = 0; j < B_N; j++)
+    for (int j = lo; j < hi; j++)
         out[j] = QK_LAPSE / 2 * g->tot[j] + (1 - QK_LAPSE) * acc[j];
 }
 
@@ -353,7 +375,7 @@ static void b_sums(const struct post *g, const double t[QK_MS], double out[B_N])
 static double expected_var(const struct post *g, const double t[QK_MS], const double wt[QK_TARGETS], double *pa)
 {
     double b[B_N];
-    b_sums(g, t, b);
+    b_sums(g, t, B_VAR_LO, B_VAR_HI, b);
     double sb = b[B_W], sa = g->tot[B_W] - sb, v = 0;
     for (int k = 0; k < QK_TARGETS; k++) {
         double b1 = b[B_D1 + k], b2 = b[B_D2 + k], a1 = g->tot[B_D1 + k] - b1, a2 = g->tot[B_D2 + k] - b2;
@@ -373,7 +395,7 @@ static double entropy(double p)
 static double plateau_info(const struct post *g, const double t[QK_MS], double *pa)
 {
     double b[B_N];
-    b_sums(g, t, b);
+    b_sums(g, t, B_ASK_LO, B_ASK_HI, b);
     double wp = g->tot[B_PLAT], wn = g->tot[B_W] - wp, wpb = b[B_PLAT], wnb = b[B_W] - wpb;
     double s = wp + wn, pp = wp / s;
     double bp = wp > 0 ? fmin(fmax(wpb / wp, 0), 1) : 0, bn = wn > 0 ? fmin(fmax(wnb / wn, 0), 1) : 0;
@@ -598,7 +620,7 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
          * the shots go to x20 and x80. */
         double wt[QK_TARGETS] = { 1, 1 - pm, 1 };
         double now = target_var(var, wt), best = -1, best_x = mean[Q50];
-        bins(&g);
+        bins(&g, ask);
         for (int c = 0; c < QK_CANDIDATES; c++) {
             double x = c0 + (c1 - c0) * c / (QK_CANDIDATES - 1), t[QK_MS], pa;
             phi_at(&g, x, t);

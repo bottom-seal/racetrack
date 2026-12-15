@@ -64,8 +64,13 @@ static void put(char *buf, size_t size, const char *s)
         snprintf(buf + used, size - used, "%s", s);
 }
 
+const char *opt_hot_name(int hot)
+{
+    return hot <= 0 ? "hot-standby" : hot == 1 ? "hot-standby(background)" : "hot-standby(safe)";
+}
+
 char *opt_describe(char *buf, size_t size, unsigned mask, int quick, int pio_direct, const char *wake_us,
-                   int wake_auto)
+                   int wake_auto, int hot)
 {
     char w[48];
     if (size == 0)
@@ -88,6 +93,11 @@ char *opt_describe(char *buf, size_t size, unsigned mask, int quick, int pio_dir
             put(buf, size, rt_opt_names[k]);
             n_on++;
         }
+    if (hot > 0) {
+        put(buf, size, " ");
+        put(buf, size, opt_hot_name(hot));
+        n_on++;
+    }
     if (n_on == 0)
         put(buf, size, " none");
     put(buf, size, " | off:");
@@ -102,7 +112,11 @@ char *opt_describe(char *buf, size_t size, unsigned mask, int quick, int pio_dir
             if (mask & OPT_BIT(k))
                 put(buf, size, " (no -Q)");
         }
-    if (n_on == OPT_COUNT + 2)
+    if (hot <= 0) {
+        put(buf, size, " ");
+        put(buf, size, opt_hot_name(0));
+    }
+    if (n_on == OPT_COUNT + 3)
         put(buf, size, " none");
     return buf;
 }

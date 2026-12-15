@@ -41,6 +41,7 @@ struct options {
     int repeats;
     int daemon;
     int external;  /* -S: slm runs the cluster; only connect and reconnect */
+    int hot;       /* hot standby after a crash: 0 off, 1 -H (background spawn), 2+ -HH (safe) */
     int pio;       /* -I pio: PIO injector, wake on GPIO23 */
     int selftest;  /* -T: only run the PIO injector's self-test */
     int calibrate; /* -K: only fire this many shots per delay for the logic analyzer */
@@ -71,7 +72,8 @@ struct counts {
 };
 
 /* Time from the end of a crashed shot (failed MsgSend, injector reply collected) to the connect to a
- * new cluster, which is ready by then; over all crashes of a sweep. */
+ * new cluster, which is ready by then; over all crashes of a sweep. With -H: to the standby's reply
+ * to RT_ACTIVATE (its wake interrupt attached), when it is just as ready. */
 struct restarts {
     int n;
     long long min_us, max_us, sum_us;

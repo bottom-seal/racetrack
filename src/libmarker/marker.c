@@ -7,10 +7,12 @@
 #include "racetrack/marker.h"
 
 #include <errno.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/dispatch.h>
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
@@ -46,6 +48,52 @@ static int fast_pins(void)
     return env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
 }
 
+/* ---- hot standby (racetrack -H) ----
+ * A standby is set up like an active instance except for what is shared with the instance that serves
+ * meanwhile: the pins (gpio-rp1 would drive the marker and the LED low under it), the GIC edge config,
+ * and the wake interrupt. GIC 160 is one level for all of GPIO bank 0: every attacher gets each
+ * interrupt and the level stays masked until all of them have unmasked, and the first to acknowledge
+ * the pin's latched edge takes it from the others. So the standby attaches nothing until RT_ACTIVATE.
+ *
+ * rt_wake_attach_event() asks for the attach; activation (rt_activate(), in the thread that receives
+ * RT_ACTIVATE) waits for that request, then attaches. A SIGEV_INTR event must be attached by the
+ * thread that will InterruptWait(), so that thread blocks in the call until activation; any other
+ * event is attached by the activating thread. */
+static volatile sig_atomic_t standby;      /* started as a standby and not activated yet */
+static volatile sig_atomic_t led_wanted;   /* rt_led() asked for while standby */
+static sem_t sb_requested;  /* an attach was asked for (posted once) */
+static sem_t sb_go;         /* activation -> the SIGEV_INTR thread: attach now */
+static sem_t sb_done;       /* that thread -> activation: attached, result in sb_rc */
+static struct sigevent sb_event;
+static int sb_deferred;     /* sb_event is attached by the activating thread */
+static int sb_rc;
+
+#define SB_REQUEST_WAIT_NS 1000000000ULL  /* how long activation waits for the attach request */
+
+static void standby_init(void)
+{
+    const char *env = getenv(RT_STANDBY_ENV);
+    if (env == NULL || strcmp(env, "1") != 0)
+        return;
+    sem_init(&sb_requested, 0, 0);
+    sem_init(&sb_go, 0, 0);
+    sem_init(&sb_done, 0, 0);
+    standby = 1;
+}
+
+int rt_is_standby(void)
+{
+    return standby;
+}
+
+static int sem_wait_all(sem_t *s)
+{
+    while (sem_wait(s) == -1)
+        if (errno != EINTR)
+            return -1;
+    return 0;
+}
+
 static unsigned wake_pin_from(const rt_config *cfg)
 {
     if (cfg != NULL && cfg->wake_pin != 0)
@@ -68,9 +116,12 @@ int rt_open(const rt_config *cfg)
         fprintf(stderr, "racetrack-marker: ThreadCtl(_NTO_TCTL_IO): %s (run as root)\n", strerror(errno));
         return -1;
     }
+    standby_init();
     if (rp1_open() == -1)
         return -1;  /* rp1.c said what failed */
     stage(RT_ST_MAPPED);
+    if (standby)
+        return 0;  /* pins and GIC config belong to the active instance, which made them so already */
     int skipped = 0;
     if ((fast_pins() ? rp1_setup_pins_fast(&skipped) : rp1_setup_pins()) == -1)
         return -1;
@@ -100,7 +151,7 @@ void rt_mark_end(void)
 
 /* ---- the wake interrupt ---- */
 
-int rt_wake_attach_event(const struct sigevent *ev)
+static int wake_attach_now(const struct sigevent *ev)
 {
     int id = InterruptAttachEvent(RP1_WAKE_IRQ, ev, _NTO_INTR_FLAGS_TRK_MSK);
     if (id == -1) {
@@ -111,6 +162,61 @@ int rt_wake_attach_event(const struct sigevent *ev)
     rp1_wake_irq_enable();
     stage(RT_ST_WAKE);
     return id;
+}
+
+int rt_wake_attach_event(const struct sigevent *ev)
+{
+    if (!standby)
+        return wake_attach_now(ev);
+    if (SIGEV_GET_TYPE(ev) != SIGEV_INTR) {
+        sb_event = *ev;
+        sb_deferred = 1;
+        sem_post(&sb_requested);
+        return 0;  /* attached at activation */
+    }
+    sem_post(&sb_requested);
+    if (sem_wait_all(&sb_go) == -1)
+        return -1;
+    sb_rc = wake_attach_now(ev);
+    sem_post(&sb_done);
+    return sb_rc;
+}
+
+/* RT_ACTIVATE: attach the wake interrupt (see "hot standby" above), take over the LED. Returns 0, or
+ * -1 with errno. Runs once; an active instance returns 0 at once. */
+static int rt_activate(void)
+{
+    if (!standby)
+        return 0;
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += (time_t)(SB_REQUEST_WAIT_NS / 1000000000ULL);
+    while (sem_timedwait_monotonic(&sb_requested, &deadline) == -1) {
+        if (errno != EINTR) {
+            fprintf(stderr, "racetrack-marker: activated, but the program never attached the wake interrupt\n");
+            errno = ETIMEDOUT;
+            return -1;
+        }
+    }
+    /* The instance that died usually crashed inside its marked region, so the marker is still high.
+     * A cold start drives it low in rp1_setup_pins(); without this the first cycle's rt_mark() makes
+     * no rising edge, the injector never fires and the shot comes out NOWAKE (seen on the Pi). */
+    rp1_marker_set(0);
+    int rc;
+    if (sb_deferred) {
+        rc = wake_attach_now(&sb_event);
+    } else {
+        sem_post(&sb_go);
+        rc = sem_wait_all(&sb_done) == -1 ? -1 : sb_rc;
+    }
+    if (rc == -1) {
+        errno = EIO;
+        return -1;
+    }
+    standby = 0;
+    if (led_wanted)
+        rp1_led_set(1);
+    return 0;
 }
 
 int rt_wake_attach_pulse(int chid, int prio, int code)
@@ -193,6 +299,13 @@ void rt_handle_message(int rcvid, const void *msg, rt_cycle_fn fn, void *arg)
     const rt_hdr_t *hdr = msg;
     if (hdr->type == _IO_CONNECT) {
         MsgReply(rcvid, EOK, NULL, 0);
+    } else if (hdr->type == RT_ACTIVATE) {
+        if (rt_activate() == 0)
+            MsgReply(rcvid, EOK, NULL, 0);
+        else
+            MsgError(rcvid, errno);
+    } else if (hdr->type == RT_CYCLE && standby) {
+        MsgError(rcvid, EAGAIN);  /* no wake interrupt yet: activate first */
     } else if (hdr->type == RT_CYCLE) {
         rt_cycle_reply_t reply = { .result = RT_OK, .cycles_per_sec = rp1_cycles_per_sec() };
         fn(arg, &reply);
@@ -233,21 +346,27 @@ int rt_serve(int chid, rt_cycle_fn fn, void *arg)
 
 /* ---- helpers ---- */
 
+/* A standby leaves the LED to the active instance: it only remembers the wish until activation. */
 void rt_led(int on)
 {
-    rp1_led_set(on);
+    if (standby)
+        led_wanted = on;
+    else
+        rp1_led_set(on);
 }
 
 static void led_off(void)
 {
-    rp1_led_set(0);
+    if (!standby)
+        rp1_led_set(0);
 }
 
 /* Only async-signal-safe work: one register write, then die of the same signal so the exit status
  * still says which signal it was. */
 static void led_off_on_signal(int sig)
 {
-    rp1_led_set(0);
+    if (!standby)
+        rp1_led_set(0);
     signal(sig, SIG_DFL);
     raise(sig);
 }

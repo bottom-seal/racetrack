@@ -122,7 +122,8 @@ static void start_sample_thread(void)
         fprintf(stderr, "sensorlog: pthread_create: %s\n", strerror(rc));
         exit(1);
     }
-    sem_wait(&thread_ready);
+    if (!rt_is_standby())  /* a standby's thread attaches at activation, which waits for it */
+        sem_wait(&thread_ready);
 }
 
 /* ---- the main thread: publish ---- */

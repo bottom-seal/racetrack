@@ -62,15 +62,31 @@ int main(void)
     check(opt_active(OPT_BIT(OPT_POLL), 0, OPT_POLL), "poll without -Q");
     check(!opt_active(0, 1, OPT_OVERLAP), "overlap off by default");
 
-    check_str(opt_describe(buf, sizeof buf, 0, 0, 0, NULL, 0),
-              "optimizations on: none | off: -X -W pincheck poll nocore overlap threads", "describe defaults");
-    check_str(opt_describe(buf, sizeof buf, OPT_ALL_MASK, 1, 1, "100", 1),
-              "optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads | off: none",
-              "describe --fast -Q");
-    check_str(opt_describe(buf, sizeof buf, opt_resolve(0, 1, 0, OPT_BIT(OPT_POLL)), 0, 1, "20000", 0),
-              "optimizations on: -X -W 20000 pincheck nocore | off: poll overlap (no -Q) threads (no -Q)",
+    check_str(opt_describe(buf, sizeof buf, 0, 0, 0, NULL, 0, 0),
+              "optimizations on: none | off: -X -W pincheck poll nocore overlap threads hot-standby",
+              "describe defaults");
+    check_str(opt_describe(buf, sizeof buf, OPT_ALL_MASK, 1, 1, "100", 1, 0),
+              "optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads | off: hot-standby",
+              "describe --fast -Q: hot standby stays off");
+    check_str(opt_describe(buf, sizeof buf, OPT_ALL_MASK, 1, 1, "100", 1, 2),
+              "optimizations on: -X -W 100 (auto) pincheck poll nocore overlap threads hot-standby(safe) | off: none",
+              "describe --fast -Q -HH");
+    check_str(opt_describe(buf, sizeof buf, opt_resolve(0, 1, 0, OPT_BIT(OPT_POLL)), 0, 1, "20000", 0, 0),
+              "optimizations on: -X -W 20000 pincheck nocore | off: poll overlap (no -Q) threads (no -Q) hot-standby",
               "describe --fast -Z poll without -Q");
-    check_str(opt_describe(buf, 20, OPT_ALL_MASK, 1, 1, "100", 1), "optimizations on: -", "describe cut to size");
+    check_str(opt_describe(buf, sizeof buf, 0, 0, 0, NULL, 0, 1),
+              "optimizations on: hot-standby(background) | off: -X -W pincheck poll nocore overlap threads",
+              "describe -H alone");
+    check_str(opt_describe(buf, sizeof buf, OPT_F_MASK, 0, 0, NULL, 0, 3),
+              "optimizations on: pincheck poll nocore hot-standby(safe) | off: -X -W overlap threads",
+              "describe -F -HHH (more H = safe)");
+    check_str(opt_describe(buf, 20, OPT_ALL_MASK, 1, 1, "100", 1, 0), "optimizations on: -", "describe cut to size");
+
+    /* Hot standby is not an -O/-Z name, and --fast never turns it on (it has no bit). */
+    check(opt_parse("hot", &m, bad, sizeof bad) == -1 && opt_parse("hot-standby", &m, bad, sizeof bad) == -1,
+          "hot standby is not an -O name");
+    check(strcmp(opt_hot_name(0), "hot-standby") == 0 && strcmp(opt_hot_name(1), "hot-standby(background)") == 0 &&
+              strcmp(opt_hot_name(2), "hot-standby(safe)") == 0, "hot standby names");
 
     check(opt_auto_wake_us(30000) == 100, "auto -W: 30 us -> 100");
     check(opt_auto_wake_us(50000) == 100, "auto -W: 50 us -> 100");

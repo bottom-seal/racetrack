@@ -10,7 +10,7 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/plain" "$T/head"
 header() {
     printf '# racetrack test-version racetrack -m naive -I pio -o x.csv\n'
-    printf '# optimizations on: none | off: -X -W pincheck poll nocore overlap threads\n'
+    printf '# optimizations on: none | off: -X -W pincheck poll nocore overlap threads hot-standby\n'
     cat "$1"
 }
 for f in results/*.csv results/v2-stretch/dense2.csv results/v2/2026-12-15-adaptive-naive.csv; do

@@ -45,3 +45,20 @@ QNX's own part is about 0.7 ms; about 9.1 ms is our test harness.
 
 - `-F` borders: 8069 +- 105 / 21415 +- 67, in line with every run above.
 - Quick search, `-Q -W 100 -X -F`, 3 runs: **64–66 ms**, 47 shots. Borders 8421–8984 / 22698–23290, within its usual ±0.3–0.7 us and the drift.
+
+## Statically linked cluster (opt-in build variant `cluster-static`)
+`-A -W 100 -X -F`, alternating dynamic / static / dynamic / static, back to back:
+
+| | dynamic (2 runs) | static (2 runs) |
+|---|---|---|
+| restart avg | 819 / 761 us | **418 / 421 us** |
+| loader + libc init | 306 / 305 us | **3 / 3 us** |
+| posix_spawn | 185 / 180 us | 156 / 153 us |
+| full map wall | 143 / 120 ms | **88 / 90 ms** |
+| LOST->CRASH | 7904 / 8105 | 7855 / 7874 |
+| CRASH->OK | 21590 / 20965 | 21350 / 21965 |
+
+- **Borders:** the same within the usual drift.
+- **Restart:** static linking halves it. What remains is QNX process creation (~155 us) and teardown (~130 us), plus about 0.1 ms of setup.
+- **Cost:** the binary grows from 22 KB to 287 KB.
+- **Opt-in only:** this changes the program under test, so the default cluster stays dynamically linked.

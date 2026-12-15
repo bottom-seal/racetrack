@@ -160,6 +160,30 @@ racetrack -m naive -I pio -A -s 0 -e 30000            # adaptive crash map, defa
 racetrack -m naive -I pio -A --fast -Q -s 0 -e 30000  # quick map in about 40 ms
 ```
 
+Example output of the adaptive run, saved from the Pi ([results/v2-stretch/va3.txt](results/v2-stretch/va3.txt)):
+
+```text
+racetrack -A, mode naive, injector pio
+adaptive search 0..30000 ns: coarse step 2000 ns x3, bisect to 50 ns x5, band 9 points x20
+zones (edges at the 50 % points):
+  LOST            0 ..      8853 ns
+  CRASH        8853 ..     21540 ns
+  OK          21540 ..     30000 ns
+transitions:
+  LOST -> CRASH: 50 % at 8853 +- 168 ns, 10-90 % width 2750 ns (7545 .. 10295), bisect bracket 9030 .. 9060, grid 500 ns
+  CRASH -> OK: 50 % at 21540 +- 67 ns, 10-90 % width 1183 ns (20765 .. 21948), bisect bracket 22000 .. 22030, grid 500 ns
+shots: 348 (coarse 48, bisect 60, band 240) in 2.4 s
+uniform sweep at 50 ns x5: 3005 shots, 8.6x the adaptive search
+```
+
+How to read it:
+
+- **zones:** what happened at each wake delay after `rt_mark()`. Before 8.9 µs the wake is missed (LOST), from 8.9 to 21.5 µs the program crashes, and after that it is handled (OK). This is the crash map in text form; the [Results](#results) section shows it as a chart.
+- **transitions:** where each border is. "50 %" is the delay where half the shots end each way, "±" is its uncertainty, and the "10-90 % width" is how gradual the border is. A wide border means the race itself is fuzzy (see [What we learned](#what-we-learned)).
+- **shots:** the adaptive search needed 348 shots. A uniform sweep at the same resolution would need 3,005.
+
+Most of this run's 2.4 s went to crash-and-restart (173 restarts, about 10 ms each). [Speed-ups](#speed-ups) shows how `--fast` cuts that.
+
 Run `racetrack` with no arguments to list every option. The [setup guide](docs/setup.md) shows the expected output at each step, what each self-test failure means, and the optional external injector.
 
 ### Test your own program

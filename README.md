@@ -2,6 +2,8 @@
 
 **Find, measure and prove fixed race conditions in QNX programs, on real hardware.**
 
+> Built for, and submitted to, the [QNX Global Hackathon 2026](https://qnx.devpost.com/). Everything in this repo was created during the hackathon (November 2 to December 15, 2026).
+
 Racetrack fires an interrupt into a running QNX program at an exact moment inside a chosen code region, shot after shot, nanosecond by nanosecond. It maps which delays break the program, then runs the same map on the fixed version to show the window is gone.
 
 It runs on **QNX 8.0** on a **Raspberry Pi 5** and needs no extra hardware. The interrupt comes from a PIO state machine inside the Pi's own RP1 I/O chip, driven by a QNX driver we wrote for it.

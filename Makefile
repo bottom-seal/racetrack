@@ -88,3 +88,23 @@ clean:
 .PHONY: all clean test-host FORCE
 FORCE:
 .SECONDARY:
+
+# ---- the marker library as a package (marker/: guide + example) ----
+# The example target is built with everything else, so the guide's example is proven to compile.
+all: $(OUT)/pair
+$(OUT)/pair: marker/example/pair.c $(MARKER_LIB)
+	$(CC) $(CFLAGS) -o $@ marker/example/pair.c $(MARKER_LIB)
+
+# make marker-zip: build/racetrack-marker-<version>-qnx800-aarch64le.zip, a self-contained folder with
+# the headers, the prebuilt library, the example and the guide (for the GitHub release).
+MARKER_PKG = racetrack-marker-$(RT_VERSION)-qnx800-aarch64le
+.PHONY: marker-zip
+marker-zip: $(MARKER_LIB) $(OUT)/pair
+	rm -rf build/$(MARKER_PKG) build/$(MARKER_PKG).zip
+	mkdir -p build/$(MARKER_PKG)/include/racetrack build/$(MARKER_PKG)/lib build/$(MARKER_PKG)/example
+	cp src/libmarker/racetrack/marker.h src/libmarker/racetrack/marker_proto.h build/$(MARKER_PKG)/include/racetrack/
+	cp $(MARKER_LIB) build/$(MARKER_PKG)/lib/
+	cp marker/example/pair.c marker/example/Makefile build/$(MARKER_PKG)/example/
+	cp marker/README.md LICENSE build/$(MARKER_PKG)/
+	cd build && zip -qr $(MARKER_PKG).zip $(MARKER_PKG)
+	@echo "built build/$(MARKER_PKG).zip"

@@ -71,7 +71,7 @@ The control was OK on 610 of 610 shots with the external injector, and 155 of 15
 
 ### It works on other programs too
 
-`sensorlog` is a second, unrelated program: an interrupt thread writes sensor samples into a double buffer while the main program publishes them. Racetrack found all three borders about 37 ns from where the code puts them, each with a standard error of about 1 ns, in about 30 ms:
+`sensorlog` is a second, unrelated program: an interrupt thread writes sensor samples into a double buffer while the main program publishes them. Racetrack found all three borders where the code puts them:
 
 | Outcome | Border found | Expected from the code |
 | --- | --- | --- |
@@ -79,13 +79,13 @@ The control was OK on 610 of 610 shots with the external injector, and 155 of 15
 | LOST (sample dropped) | 15.04 µs | 15 µs |
 | OK | 20.04 µs | 20 µs |
 
-These are measured from the marker to the moment the interrupt thread runs. Since sensorlog's borders are sharp to a few nanoseconds, the cluster's fuzzy borders are real behaviour of that race, not noise in our instrument. Its control, which uses a priority-inheritance mutex, is OK on 255 of 255 shots. Data: [results/v3/summary.md](results/v3/summary.md).
+These come from a 0.5 µs sweep, measured from the marker to the moment the interrupt thread runs. The adaptive search then pins each border to ±1 ns, within 6 ns from run to run, in about 30 ms. Since sensorlog's borders are sharp to a few nanoseconds, the cluster's fuzzy borders are real behaviour of that race, not noise in our instrument. Its control, which uses a priority-inheritance mutex, is OK on 255 of 255 shots. Data: [results/v3/summary.md](results/v3/summary.md).
 
-The marker library comes with a third, 127-line example ([`marker/example/pair.c`](marker/example/pair.c)). In a 0 to 30 µs sweep, Racetrack finds its CORRUPT window on 78 of 155 shots, and its control is OK on 155 of 155 ([results/card-check/summary.md](results/card-check/summary.md)).
+The marker library comes with a third, 127-line example ([`marker/example/pair.c`](marker/example/pair.c)). Racetrack finds its CORRUPT window from about 2.3 to 17.3 µs, and its control is OK on 155 of 155 shots ([results/marker-package/summary.md](results/marker-package/summary.md)).
 
 ### Timing accuracy
 
-We checked both injectors with a logic analyzer (24 MHz, so 41.7 ns per sample). The on-board injector lands on average 7 to 14 ns after the requested delay ([results/v2-stretch/analyzer-pio-delay.txt](results/v2-stretch/analyzer-pio-delay.txt)). The external injector lands within one analyzer sample from 1 to 60 µs ([results/2026-12-14-analyzer-check.md](results/2026-12-14-analyzer-check.md)), and it missed 0 of 1,220 shots in the sweeps behind the crash map.
+We checked both injectors with a logic analyzer (24 MHz, so 41.7 ns per sample). The on-board injector lands each requested delay with a constant offset of 7 to 14 ns that does not grow with the delay ([results/v2-stretch/analyzer-pio-delay.txt](results/v2-stretch/analyzer-pio-delay.txt)). The external injector lands within one analyzer sample from 1 to 60 µs ([results/2026-12-14-analyzer-check.md](results/2026-12-14-analyzer-check.md)), and it missed 0 of 1,220 shots in the sweeps behind the crash map.
 
 ### Speed-ups
 
@@ -93,15 +93,15 @@ A plain `racetrack` run uses no speed-ups, so by default it measures the program
 
 | Speed-up | Gain | Trade-off |
 | --- | --- | --- |
-| Write the delay straight into the PIO's FIFO, skipping RP1's firmware (`-X`) | host work per shot down to about 1.7 µs | a self-test checks it first; if it fails, Racetrack falls back to the firmware |
+| Write the delay straight into the PIO, skipping RP1's firmware (`-X`) | 18 µs → 1.7 µs CPU work per shot | uses a FIFO window Linux only uses for DMA; a self-test checks it first, else the firmware is used |
 | Shorter wait before calling a shot LOST (`-W`) | 20 ms → 0.16 ms per LOST shot | must stay above the last delay plus 50 µs; keeps a core busy |
-| Fast restart (`-F`): skip pin setup that is already done, poll for the restarted program, no core dump | about 13 ms → about 0.8 ms per crash | nothing left to inspect after a crash |
+| Fast restart (`-F`): skip pin setup that is already done, poll for the restarted program, no core dump | about 13 ms → 0.85 ms per crash | nothing left to inspect after a crash |
 | Program built with its libraries included (`cluster-static`) | restart 0.8 → 0.42 ms | a slightly different binary from the one under test |
-| Quick search (`-Q`): 47 well-chosen shots plus a model | about 330 → 47 shots | less precise (about ±0.3 to 0.7 µs vs about ±0.1 µs) |
+| Quick search (`-Q`): 47 well-chosen shots plus a model | about 330 → 47 shots | less precise (±0.27 µs vs ±0.07–0.09 µs) |
 | Search maths on a second thread, during the restart | 35 → 26 ms of maths | another busy core |
-| Hot standby (`-HH`): a spare copy takes over after a crash | service back in about 0.14 to 0.22 ms | `-H` (spare started in the background) widens the crash window by about 2 to 3 µs; `-HH` doesn't |
+| Hot standby (`-HH`): a spare copy takes over after a crash | service back in about 0.15 ms | `-H` (spare started in the background) widens the crash window by about 2 µs; `-HH` doesn't |
 
-Together they take a full adaptive map of the cluster from about 1.5 to 5.5 s in our earlier runs to about 0.14 to 0.16 s with `--fast`, and about 0.09 to 0.11 s with `cluster-static`, with the same borders within the cluster's run-to-run drift. `--fast -Q` maps the cluster in about 40 ms. A check that short can run at boot or on every build, not only in the lab. Data: [results/speed2/summary.md](results/speed2/summary.md), [results/hot-standby/summary.md](results/hot-standby/summary.md), [results/card-check/summary.md](results/card-check/summary.md), and [docs/design.md](docs/design.md) for every option and its side effect.
+Together they take a full map from 3.87 s to about 0.2 s with the same borders, and `--fast -Q` maps the cluster in about 40 ms. A check that short can run at boot or on every build, not only in the lab. Data: [results/speed2/](results/speed2/), [results/v2-stretch/](results/v2-stretch/), [results/hot-standby/summary.md](results/hot-standby/summary.md), [results/card-check/summary.md](results/card-check/summary.md), and [docs/design.md](docs/design.md) for every option and its side effect.
 
 Where a crash-and-restart used to take about 13 ms, only about 0.7 ms of that was QNX itself: spawn 0.23 ms, loading 0.31 ms, teardown 0.10 ms, `name_attach` 0.02 ms. The rest was our own harness (about 9 ms) and the core dump (about 3 ms).
 
@@ -246,7 +246,7 @@ docs/            setup guide, reproducible build, design notes
 
 - **Our instrument was never the limit.** sensorlog's borders are sharp to a few nanoseconds, so the cluster's fuzzy borders are real behaviour of that race.
 - **Measure before optimizing.** A crash-and-restart first took about 13 ms, but only about 0.7 ms of that was QNX.
-- **The tool can disturb the race.** Starting a hot standby in the background widened the crash window by about 2 to 3 µs. That's why every speed-up is opt-in and checked against a normal run.
+- **The tool can disturb the race.** Starting a hot standby in the background widened the crash window by about 2 µs. That's why every speed-up is opt-in and checked against a normal run.
 - **A clean result needs a control.** A known-good version staying clean is what makes the CRASH zone believable.
 - **QNX details matter in real-time code.** Priority inheritance on `MsgSend` can quietly lower a real-time receiver's priority unless its channel uses `_NTO_CHF_FIXED_PRIORITY`.
 

@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Racetrack</title>
+<meta name="claude:search" content="Story-style project site for Racetrack, a QNX 8.0 tool on the Raspberry Pi 5 that fires a hardware wake-up at exact delays to expose interrupt race conditions and draw a crash map. It walks through the problem, the solution, how it was built from V1 to V2, and the results as a click-through deck of full-screen pages with Back and Next buttons, page dots and arrow keys. Pages use signal-trace and block diagrams, an interactive delay slider and bar charts, in aluminium grey, black and orange.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#e9eaec,#141517);--panel:light-dark(#ffffff,#1e2023);--ink:light-dark(#111214,#ececec);--mute:light-dark(#5b5f66,#a3a8b0);
+--line:light-dark(#c9ccd1,#33363b);--acc:#ff4f00;--lost:light-dark(#9aa0a8,#5c6168);--ok:light-dark(#ffffff,#2b2e33);--cor:light-dark(#8a2c00,#ff9a66);
+--mono:"Geist Mono",ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 Geist,system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden;display:flex;flex-direction:column}
+a{color:inherit}
+h1,h2{font-weight:500;line-height:1.05;letter-spacing:-.02em;margin:0 0 .4em}
+h1{font-size:clamp(32px,min(5.2vw,8vh),60px)}
+h2{font-size:clamp(26px,min(3.4vw,6vh),44px);max-width:24ch}
+p{margin:0 0 .9em;max-width:62ch}
+code,.mono{font-family:var(--mono);font-size:.92em}
+code{overflow-wrap:anywhere}
+small,.note{color:var(--mute);font-size:14px}
+
+/* top bar */
+header{display:flex;align-items:center;gap:16px;padding:10px max(3vw,16px);border-bottom:1px solid var(--line);flex:none}
+header b{font-weight:700;letter-spacing:-.01em}
+header .where{color:var(--mute);font-size:14px;margin-inline-start:auto;white-space:nowrap}
+header nav{display:flex;gap:8px}
+
+/* deck */
+#deck{flex:1;display:flex;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;scrollbar-width:none;overscroll-behavior-x:contain}
+#deck::-webkit-scrollbar{display:none}
+.slide{flex:0 0 100%;scroll-snap-align:start;overflow-y:auto;padding:clamp(20px,4vh,48px) max(5vw,16px) 24px;display:flex}
+.in{width:100%;max-width:1240px;margin:auto;display:grid;gap:clamp(20px,3vw,48px);grid-template-columns:minmax(0,1fr)}
+@media(min-width:900px){.two{grid-template-columns:minmax(0,5fr) minmax(0,7fr);align-items:center}}
+.lead{font-size:clamp(17px,1.4vw,20px)}
+
+/* footer controls */
+footer{flex:none;display:flex;align-items:center;gap:12px;padding:10px max(3vw,16px);border-top:1px solid var(--line)}
+button,.btn{font:inherit;min-height:44px;min-width:44px;padding:0 18px;border-radius:999px;border:1px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;gap:8px;text-decoration:none;white-space:nowrap}
+button.pri,.btn.pri{background:var(--ink);color:var(--bg)}
+button:disabled{opacity:.3;cursor:default}
+button:focus-visible,.btn:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+#dots{display:flex;gap:2px;flex:1;justify-content:center;flex-wrap:wrap}
+#dots button{border:0;padding:0;min-width:28px;min-height:44px;border-radius:0;position:relative}
+#dots button::after{content:"";position:absolute;left:6px;right:6px;top:20px;height:4px;border-radius:2px;background:var(--line)}
+#dots button[aria-current=true]::after{background:var(--acc)}
+#count{font-size:14px;color:var(--mute);white-space:nowrap}@media(max-width:700px){#count{display:none}}
+@media(max-width:560px){footer .lbl{display:none}footer button{padding:0 12px}#dots button{min-width:20px}}
+
+/* shared bits */
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:clamp(14px,2vw,24px)}
+.fig{overflow-x:auto}
+.fig svg{display:block;width:100%;height:auto;min-width:520px}
+.big{white-space:nowrap;font-size:clamp(36px,min(5.5vw,9vh),72px);font-weight:500;letter-spacing:-.03em;line-height:1}
+.big em{font-style:normal;color:var(--acc)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px}
+.stats div{border-top:2px solid var(--ink);padding-top:8px}
+.stats b{display:block;font-size:clamp(24px,2.6vw,34px);font-weight:500;letter-spacing:-.02em}
+.links{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:9px 10px 9px 0;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:500;color:var(--mute);font-size:14px}
+ol.steps{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+ol.steps li{display:grid;grid-template-columns:36px minmax(0,1fr);gap:12px;align-items:start}
+ol.steps li span{width:32px;height:32px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;font-weight:700;font-size:15px}
+ol.steps b{display:block}
+
+/* crash map bands */
+.map{display:grid;gap:10px}
+.row{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:10px;align-items:center}
+.row>span{font-size:14px;color:var(--mute)}
+.band{position:relative;display:flex;height:48px;border-radius:8px;overflow:hidden;border:1px solid var(--line)}
+.band i{display:grid;place-items:center;font-style:normal;font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden}
+.L{background:var(--lost);color:#111}
+.C{background:var(--acc);color:#111}
+.O{background:var(--ok);color:var(--ink)}
+.X{background:var(--cor);color:light-dark(#fff,#111)}
+.LC{background:repeating-linear-gradient(135deg,var(--lost) 0 6px,var(--acc) 6px 12px)}
+.CO{background:repeating-linear-gradient(135deg,var(--acc) 0 6px,var(--ok) 6px 12px)}
+.ptr{position:absolute;top:-4px;bottom:-4px;width:3px;background:var(--ink);left:0;transform:translateX(-1px);pointer-events:none}
+.axis{display:flex;justify-content:space-between;font-family:var(--mono);font-size:13px;color:var(--mute);margin-left:calc(7.5em + 10px)}
+input[type=range]{width:100%;accent-color:var(--acc);height:44px;font-size:16px}
+.readout{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+.readout div{border-radius:10px;padding:12px 14px;border:1px solid var(--line);background:var(--panel)}
+.readout b{display:block;font-size:22px;font-weight:500}
+.key{display:flex;gap:16px;flex-wrap:wrap;font-size:14px}
+.key span{display:inline-flex;align-items:center;gap:6px}
+.key i{width:14px;height:14px;border-radius:3px;border:1px solid var(--line);display:inline-block}
+
+/* hbars */
+.bars{display:grid;gap:14px}
+.bar{display:grid;gap:4px}
+.bar .t{display:flex;justify-content:space-between;gap:12px;font-size:15px;flex-wrap:wrap}
+.bar .t span:last-child{font-family:var(--mono);font-size:14px;color:var(--mute)}
+.track{height:14px;background:var(--line);border-radius:7px;position:relative;overflow:hidden}
+.track i{position:absolute;inset:0 auto 0 0;background:var(--ink);border-radius:7px}
+.track i.a{background:var(--acc)}
+.stack{display:flex;height:40px;border-radius:8px;overflow:hidden}
+.stack i{display:grid;place-items:center;font-style:normal;font-size:13px;white-space:nowrap;overflow:hidden}
+
+/* hero shot grid */
+#shots{display:grid;grid-template-columns:repeat(60,minmax(0,1fr));gap:2px}
+#shots i{aspect-ratio:1/3;border-radius:2px;box-shadow:inset 0 0 0 1px var(--line);transition:background .15s}
+#shots i.ok{box-shadow:inset 0 0 0 1px var(--mute)}
+.feat{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.feat div{border-left:3px solid var(--ink);padding:4px 0 4px 12px}
+.feat b{display:block;font-family:var(--mono);font-size:14px;font-weight:500}
+.feat span{font-size:15px;color:var(--mute)}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;overflow-x:auto;font-family:var(--mono);font-size:14px;margin:0}
+.team{display:flex;gap:10px;flex-wrap:wrap}
+.team a{font-family:var(--mono);font-size:15px;border:1px solid var(--line);border-radius:999px;padding:8px 14px;text-decoration:none;background:var(--panel)}
+svg text{font-family:Geist,system-ui,sans-serif}
+.svgmono{font-family:var(--mono)}
+.kick{color:var(--acc);font-weight:500;font-size:clamp(18px,min(1.8vw,3vh),24px);margin:0 0 12px}
+.tl{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:14px;counter-reset:t}
+.tl li{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:6px;position:relative}
+.tl li.on{border:2px solid var(--acc)}
+.tl .v{font-size:14px;color:var(--mute)}
+.tl b{font-size:18px;font-weight:500;line-height:1.2}
+.tl span{font-size:15px}
+.tl em{font-style:normal;font-family:var(--mono);font-size:14px;margin-top:auto;padding-top:8px;border-top:1px solid var(--line)}
+.parts{display:grid;gap:10px;margin:8px 0 16px}
+.parts div{display:grid;grid-template-columns:9.5em minmax(0,1fr);gap:12px;border-top:1px solid var(--line);padding-top:10px}
+.parts b{font-weight:500}
+.parts span{color:var(--mute);font-size:15px}
+@media(prefers-reduced-motion:reduce){#deck{scroll-behavior:auto}#shots i{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <b>Racetrack</b>
+  <span class="where">QNX 8.0 · Raspberry Pi 5</span>
+  <nav id="toplinks"></nav>
+</header>
+
+<main id="deck" aria-roledescription="slides">
+
+<section class="slide" id="problem" aria-label="The problem">
+ <div class="in two">
+  <div>
+   <p class="kick">The problem</p>
+   <h1>Bugs that only happen when an interrupt lands in the wrong microseconds</h1>
+   <p>The bug class: an interrupt arrives while the code it interrupts is halfway through changing state. Outside a window a few microseconds wide, everything works.</p>
+   <p>Bench tests almost never hit that window, and adding logging shifts the timing enough to hide it. Racetrack hits it on purpose, at a known moment, every time.</p>
+   <div class="panel" style="margin-top:18px">
+    <p style="margin-bottom:.4em"><b>A real example of this kind of bug</b></p>
+    <p style="margin:0" class="note">In 2025 Ford recalled about 585,000 vehicles over one timing bug (NHTSA <a href="https://www.nhtsa.gov/recalls?nhtsaId=25V540">25V540</a> and <a href="https://www.nhtsa.gov/recalls?nhtsaId=25V788">25V788</a>): a CAN wake-up arriving while the instrument cluster went to sleep caused a memory-protection fault and a blank cluster. We don't know what OS those clusters run, and we did not reproduce Ford's code. It is the same <i>kind</i> of race.</p>
+   </div>
+  </div>
+  <div class="panel fig">
+   <svg viewBox="0 0 640 330" aria-label="Timeline: the cluster goes to sleep and unmaps its framebuffer; a wake landing early is lost, in the middle it crashes, late is fine">
+    <text x="0" y="22" font-size="15" font-weight="500" fill="var(--ink)">Our cluster stand-in going to sleep</text>
+    <rect x="0" y="44" width="200" height="54" rx="8" fill="var(--ok)" stroke="var(--line)"/>
+    <rect x="200" y="44" width="230" height="54" rx="8" fill="var(--acc)"/>
+    <rect x="430" y="44" width="210" height="54" rx="8" fill="var(--ok)" stroke="var(--line)"/>
+    <text x="14" y="68" font-size="14" fill="var(--ink)">sleep requested</text><text x="14" y="88" font-size="13" fill="var(--mute)">rt_mark() here</text>
+    <text x="214" y="68" font-size="14" fill="#111">framebuffer unmapped,</text><text x="214" y="88" font-size="14" fill="#111">"awake" flag not yet cleared</text>
+    <text x="444" y="68" font-size="14" fill="var(--ink)">asleep, state consistent</text>
+    <g stroke="var(--ink)" stroke-width="2" fill="none">
+     <path d="M100 150 V108" marker-end="url(#ah)"/><path d="M315 150 V108" marker-end="url(#ah)"/><path d="M535 150 V108" marker-end="url(#ah)"/>
+    </g>
+    <text x="100" y="172" text-anchor="middle" font-size="14" fill="var(--ink)">wake here</text>
+    <text x="315" y="172" text-anchor="middle" font-size="14" fill="var(--ink)">wake here</text>
+    <text x="535" y="172" text-anchor="middle" font-size="14" fill="var(--ink)">wake here</text>
+    <rect x="40" y="188" width="120" height="34" rx="17" fill="var(--lost)"/><text x="100" y="210" text-anchor="middle" font-size="14" font-weight="500" fill="#111">LOST</text>
+    <rect x="255" y="188" width="120" height="34" rx="17" fill="var(--acc)"/><text x="315" y="210" text-anchor="middle" font-size="14" font-weight="500" fill="#111">CRASH</text>
+    <rect x="475" y="188" width="120" height="34" rx="17" fill="var(--ok)" stroke="var(--line)"/><text x="535" y="210" text-anchor="middle" font-size="14" font-weight="500" fill="var(--ink)">OK</text>
+    <text x="100" y="246" text-anchor="middle" font-size="13" fill="var(--mute)">the wake is ignored</text>
+    <text x="315" y="246" text-anchor="middle" font-size="13" fill="var(--mute)">handler draws on a just-</text>
+    <text x="315" y="264" text-anchor="middle" font-size="13" fill="var(--mute)">unmapped framebuffer</text>
+    <text x="535" y="246" text-anchor="middle" font-size="13" fill="var(--mute)">handled normally</text>
+    <path d="M200 296 H430" stroke="var(--acc)" stroke-width="2" marker-end="url(#ah)" marker-start="url(#ah2)"/>
+    <text x="315" y="320" text-anchor="middle" font-size="14" fill="var(--ink)">the race window: microseconds wide</text>
+   </svg>
+  </div>
+ </div>
+</section>
+
+
+
+<section class="slide" id="solution" aria-label="The solution">
+ <div class="in two">
+  <div>
+   <p class="kick">The solution</p>
+   <h2>Racetrack: make the race happen on demand, then map it</h2>
+   <p class="lead">Add one call, <code>rt_mark()</code>, where your risky code starts. Racetrack fires a hardware wake-up at an exact delay after it, 5 ns at a time, shot after shot, and draws a <b>crash map</b> of which timings are fine, ignored, or crash the program.</p>
+   <p>It catches the bug and shows where it is; it doesn't change your code. The injector runs inside the Pi 5's own I/O chip, so you need no probe and no wires.</p>
+   <p class="note">QNX 8.0 · Raspberry Pi 5 · no extra hardware needed</p>
+   <div class="links" id="herolinks"></div>
+  </div>
+  <div class="panel">
+   <div class="fig"><svg viewBox="0 0 640 230" aria-label="Signal trace: the marker rises, then the wake fires after an exact delay">
+    <g class="svgmono" font-size="13" fill="var(--mute)">
+     <text x="0" y="44">marker</text><text x="0" y="114">wake</text><text x="0" y="200">delay</text>
+    </g>
+    <path d="M80 60 H150 V28 H630" fill="none" stroke="var(--ink)" stroke-width="2.5"/>
+    <path id="wakeTrace" d="M80 130 H300 V98 H310 V130 H630" fill="none" stroke="var(--acc)" stroke-width="2.5"/>
+    <line x1="150" y1="20" x2="150" y2="200" stroke="var(--line)" stroke-dasharray="4 4"/>
+    <line id="wakeLine" x1="300" y1="90" x2="300" y2="200" stroke="var(--line)" stroke-dasharray="4 4"/>
+    <path id="dArrow" d="M150 186 H300" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ah)" marker-start="url(#ah2)"/>
+    <text id="dText" x="225" y="178" text-anchor="middle" font-size="14" fill="var(--ink)" class="svgmono">10.000 µs</text>
+    <text x="156" y="20" font-size="13" fill="var(--mute)">rt_mark()</text>
+    <defs>
+     <marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="var(--ink)"/></marker>
+     <marker id="ah2" viewBox="0 0 8 8" refX="1" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M8 0L0 4L8 8z" fill="var(--ink)"/></marker>
+    </defs>
+   </svg></div>
+   <p class="note" style="margin:14px 0 6px">Each shot fires the wake at a new delay and records how the program ended. Shots fill in the crash map:</p>
+   <div id="shots" aria-hidden="true"></div>
+   <div class="axis" style="margin-left:0"><span>0 µs</span><span>30</span><span>60 µs</span></div>
+   <div class="key" style="margin-top:10px"><span><i class="L"></i>LOST: wake ignored</span><span><i class="C"></i>CRASH</span><span><i class="O" style="border-color:var(--mute)"></i>OK</span></div>
+  </div>
+ </div>
+</section>
+
+
+
+<section class="slide" id="how" aria-label="How it works">
+ <div class="in two">
+  <div>
+   <p class="kick">How it works</p>
+   <h2>One call in your code, one tiny program in the Pi's I/O chip</h2>
+   <ol class="steps">
+    <li><span>1</span><div><b>Marker</b>The program calls <code>rt_mark()</code> at the start of its risky code, which raises GPIO17.</div></li>
+    <li><span>2</span><div><b>Injector</b>An 11-instruction program in the RP1's PIO watches that pin and, after the programmed delay, fires the wake on GPIO23. It's all inside the chip, so no wire is needed.</div></li>
+    <li><span>3</span><div><b>Shot</b>The wake reaches the program as a QNX pulse. It reports OK, LOST or CORRUPT, or it crashes and QNX restarts it.</div></li>
+    <li><span>4</span><div><b>Search</b>Racetrack picks the next delay from the results so far: a coarse pass, then dense shots only near the borders.</div></li>
+   </ol>
+  </div>
+  <div class="panel fig">
+   <svg viewBox="0 0 640 400" aria-label="Block diagram of the Raspberry Pi 5: CPU runs QNX with the program and racetrack; RP1 chip holds the PIO injector between GPIO17 and GPIO23">
+    <rect x="4" y="4" width="632" height="392" rx="18" fill="none" stroke="var(--line)" stroke-width="2"/>
+    <text x="22" y="32" font-size="14" fill="var(--mute)">Raspberry Pi 5 running stock QNX 8.0</text>
+    <!-- CPU -->
+    <rect x="22" y="50" width="300" height="320" rx="12" fill="var(--bg)" stroke="var(--ink)" stroke-width="1.5"/>
+    <text x="38" y="76" font-size="15" font-weight="500" fill="var(--ink)">CPU · QNX</text>
+    <rect x="38" y="92" width="268" height="104" rx="10" fill="var(--panel)" stroke="var(--line)"/>
+    <text x="52" y="116" font-size="14" font-weight="500" fill="var(--ink)">Program under test</text>
+    <text x="52" y="140" font-size="13" fill="var(--mute)" class="svgmono">rt_mark();</text>
+    <text x="52" y="160" font-size="13" fill="var(--mute)" class="svgmono">/* risky code */</text>
+    <text x="52" y="180" font-size="13" fill="var(--mute)" class="svgmono">rt_serve(...);</text>
+    <rect x="38" y="250" width="268" height="104" rx="10" fill="var(--ink)"/>
+    <text x="52" y="276" font-size="14" font-weight="500" fill="var(--bg)">racetrack</text>
+    <text x="52" y="300" font-size="13" fill="var(--bg)" opacity=".8">search · crash map</text>
+    <text x="52" y="320" font-size="13" fill="var(--bg)" opacity=".8">/dev/racetrack · restarts</text>
+    <text x="52" y="340" font-size="13" fill="var(--bg)" opacity=".8">sets next delay</text>
+    <path d="M140 246 V200" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ah)"/>
+    <path d="M200 200 V246" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ah)"/>
+    <text x="146" y="228" font-size="12" fill="var(--mute)">spawn</text><text x="206" y="228" font-size="12" fill="var(--mute)">outcome</text>
+    <!-- RP1 -->
+    <rect x="388" y="50" width="230" height="320" rx="12" fill="var(--bg)" stroke="var(--ink)" stroke-width="1.5"/>
+    <text x="404" y="76" font-size="15" font-weight="500" fill="var(--ink)">RP1 I/O chip</text>
+    <rect x="410" y="150" width="186" height="110" rx="10" fill="var(--acc)"/>
+    <text x="424" y="178" font-size="15" font-weight="500" fill="#111">PIO injector</text>
+    <text x="424" y="202" font-size="13" fill="#111">wait for marker</text>
+    <text x="424" y="222" font-size="13" fill="#111">count exact delay</text>
+    <text x="424" y="242" font-size="13" fill="#111">fire wake · 5 ns steps</text>
+    <rect x="410" y="96" width="186" height="34" rx="8" fill="var(--panel)" stroke="var(--line)"/><text x="424" y="118" font-size="13" fill="var(--ink)" class="svgmono">GPIO17 · marker in</text>
+    <rect x="410" y="280" width="186" height="34" rx="8" fill="var(--panel)" stroke="var(--line)"/><text x="424" y="302" font-size="13" fill="var(--ink)" class="svgmono">GPIO23 · wake out</text>
+    <path d="M503 130 V146" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ah)"/>
+    <path d="M503 260 V276" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ah)"/>
+    <!-- links over PCIe -->
+    <path d="M306 120 H406" stroke="var(--ink)" stroke-width="2" marker-end="url(#ah)"/>
+    <text x="316" y="112" font-size="12" fill="var(--mute)">1 marker</text>
+    <path d="M406 297 C360 297 360 160 310 160" stroke="var(--acc)" stroke-width="2.5" fill="none" marker-end="url(#ah)"/>
+    <text x="330" y="232" font-size="12" fill="var(--mute)">2 wake →</text><text x="330" y="248" font-size="12" fill="var(--mute)">QNX pulse</text>
+    <path d="M306 300 C350 300 360 205 406 205" stroke="var(--ink)" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#ah)"/>
+    <text x="324" y="352" font-size="12" fill="var(--mute)">delay written straight to the PIO over PCIe</text>
+   </svg>
+  </div>
+ </div>
+</section>
+
+
+
+<section class="slide" id="how-we-made-it" aria-label="How we made it">
+ <div class="in">
+  <div>
+   <p class="kick">How we made it</p>
+   <h2>From an external probe to a tool that lives inside the Pi</h2>
+  </div>
+  <ol class="tl" id="timeline"></ol>
+  <p class="note">V1 stays in the repo as an independent cross-check: two injectors on different hardware find the same race window, so the window belongs to the program, not to the injector.</p>
+ </div>
+</section>
+
+
+<section class="slide" id="crash-map" aria-label="It finds the race">
+ <div class="in">
+  <div>
+   <p class="kick">Result: it finds the race</p>
+   <h2>The crash map: where the cluster stand-in breaks, and where it doesn't</h2>
+   <p>Drag the delay to fire a shot. The race-prone version crashes from 13 to 22 µs. Its <b>control</b>, a correctly written version, is OK everywhere, which is what makes the clean zones believable.</p>
+  </div>
+  <div class="panel">
+   <div class="map">
+    <div class="row"><span>Race-prone</span><div class="band" id="bandA"><div class="ptr" id="ptrA"></div></div></div>
+    <div class="row"><span>Control</span><div class="band"><i class="O" style="flex:1">OK on every shot</i><div class="ptr" id="ptrB"></div></div></div>
+    <div class="axis"><span>0</span><span>10</span><span>20</span><span>30</span><span>40</span><span>50</span><span>60 µs</span></div>
+   </div>
+   <label for="delay" class="note" style="display:block;margin-top:10px">Wake delay after the marker: <b id="dval" class="mono" style="color:var(--ink)">17.0 µs</b></label>
+   <input type="range" id="delay" min="0" max="60" step="0.5" value="17">
+   <div class="readout">
+    <div><small>Race-prone version</small><b id="outA">CRASH</b><small id="whyA"></small></div>
+    <div><small>Control</small><b>OK</b><small>610 of 610 shots with the external injector, 155 of 155 on every on-board run</small></div>
+   </div>
+  </div>
+  <p class="note">Hatched zones are borders where outcomes mix. The borders shift by about 0.6 to 1.2 µs between runs, because this race is genuinely fuzzy: the handler checks "am I awake?" and then draws, as two separate steps.</p>
+ </div>
+</section>
+
+
+
+<section class="slide" id="other-programs" aria-label="You can trust the map">
+ <div class="in two">
+  <div>
+   <p class="kick">Result: you can trust the map</p>
+   <h2>Sharp borders on other programs prove the tool isn't the noise</h2>
+   <p><b>sensorlog</b> is an unrelated program: an interrupt writes sensor samples into a buffer while the main program reads them. Racetrack finds each of its three borders where the code puts them, and the adaptive search pins each one to ±1 ns.</p>
+   <p>Because these borders are sharp to the nanosecond, the cluster's fuzzy borders are real behaviour of that race, not jitter in our instrument.</p>
+   <div class="stats" style="margin:4px 0 16px">
+    <div><b>7–14 ns</b><small>constant offset, on-board injector, on a logic analyzer</small></div>
+    <div><b>0 / 1,220</b><small>shots missed by the V1 probe, within 42 ns</small></div>
+   </div>
+   <p class="note">The marker library also ships a 127-line example, <code>pair.c</code>: CORRUPT window from about 2.3 to 17.3 µs, control OK on 155 of 155 shots.</p>
+  </div>
+  <div class="panel">
+   <div class="map">
+    <div class="row"><span>sensorlog</span><div class="band" id="bandS"></div></div>
+    <div class="row"><span>pair.c</span><div class="band" id="bandP"></div></div>
+    <div class="axis"><span>0</span><span>5</span><span>10</span><span>15</span><span>20</span><span>25 µs</span></div>
+   </div>
+   <table style="margin-top:20px">
+    <thead><tr><th>sensorlog outcome</th><th>Border found</th><th>From the code</th></tr></thead>
+    <tbody>
+     <tr><td>CORRUPT: torn read, caught by checksum</td><td class="mono">5.04 µs</td><td class="mono">5 µs</td></tr>
+     <tr><td>LOST: sample dropped</td><td class="mono">15.04 µs</td><td class="mono">15 µs</td></tr>
+     <tr><td>OK</td><td class="mono">20.04 µs</td><td class="mono">20 µs</td></tr>
+    </tbody>
+   </table>
+  </div>
+ </div>
+</section>
+
+
+
+<section class="slide" id="speed" aria-label="Fast enough for boot or CI">
+ <div class="in two">
+  <div>
+   <p class="kick">Result: fast enough for boot or CI</p>
+   <h2>A full map in about 0.2 s, quick enough to run at boot or on every build</h2>
+   <p class="big">3.87 s <span style="color:var(--mute)">→</span> <em>0.2 s</em></p>
+   <p>Same borders, with the safe speed-ups on (<code>--fast</code>). Add the quick search (<code>-Q</code>) and the cluster maps in about 40 ms. A plain run uses no speed-ups, every one can be turned off with <code>-Z</code>, and each results file records which were on.</p>
+   <p style="margin-top:20px"><b>Where a 13 ms crash-and-restart went</b></p>
+   <div class="stack" id="restart"></div>
+   <p class="note" style="margin-top:8px">QNX itself was only about 0.7 ms: spawn 0.23, loading 0.31, teardown 0.10, <code>name_attach</code> 0.02.</p>
+  </div>
+  <div class="panel">
+   <p style="margin-bottom:14px"><b>Each speed-up, before and after</b></p>
+   <div class="bars" id="speedbars"></div>
+   <p class="note" style="margin:14px 0 0">The grey bar is the old cost and the orange bar the new one, on the same scale for each row. Background hot standby (<code>-H</code>) widened the crash window by about 2 µs, so it is never on by default; <code>-HH</code> doesn't.</p>
+  </div>
+ </div>
+</section>
+
+
+
+<section class="slide" id="library" aria-label="Ready to use">
+ <div class="in two">
+  <div>
+   <p class="kick">Result: ready to use</p>
+   <h2>Take the library, mark your risky code, test your own program</h2>
+   <div class="parts" id="parts"></div>
+   <div class="links" id="trylinks"></div>
+  </div>
+  <div class="panel">
+   <p><b>Make your own program testable</b></p>
+   <ol class="steps">
+    <li><span>1</span><div><b>Include and link</b>Include <code>&lt;racetrack/marker.h&gt;</code> and link with <code>-lracetrack-marker</code>.</div></li>
+    <li><span>2</span><div><b>Open, mark, serve</b>Call <code>rt_open()</code> at startup, <code>rt_mark()</code> right before the risky code, and <code>rt_serve()</code> to talk to racetrack.</div></li>
+    <li><span>3</span><div><b>Run racetrack on it</b>Point racetrack at your program and get its crash map.</div></li>
+   </ol>
+   <p class="note" style="margin-top:14px">The exact commands and calls are in the setup guide and the marker library guide. The release holds a ready boot image for the Pi 5, the marker zip (headers, prebuilt static library, example, guide) and MD5SUMS. The build is reproducible: a fresh clone gives byte-identical files.</p>
+  </div>
+ </div>
+</section>
+
+
+<section class="slide" id="qnx" aria-label="Built on QNX">
+ <div class="in">
+  <p class="kick">Built on QNX</p>
+   <h2>Built on QNX's own primitives, with no kernel changes</h2>
+  <div class="feat" id="feats"></div>
+  <p class="note">Everything runs on stock QNX 8.0 and Raspberry Pi 5 BSP build 738. A TLA+ model checked with TLC finds both failures (LOST and CRASH) in the race-prone cluster and none in the control.</p>
+ </div>
+</section>
+
+
+
+
+
+
+
+<section class="slide" id="team" aria-label="Team">
+ <div class="in" style="justify-items:start">
+  <p class="kick">Team</p>
+  <h2>Built by four contributors</h2>
+  <div class="team">
+   <a href="https://github.com/bottom-seal">@bottom-seal</a>
+   <a href="https://github.com/d11nn">@d11nn</a>
+   <a href="https://github.com/77noora">@77noora</a>
+   <a href="https://github.com/alin080417-maker">@alin080417-maker</a>
+  </div>
+  <div class="links" id="endlinks"></div>
+  <p class="note">MIT licensed.</p>
+ </div>
+</section>
+
+</main>
+
+<footer>
+ <button id="prev" aria-label="Previous page">← <span class="lbl">Back</span></button>
+ <div id="dots" role="tablist" aria-label="Pages"></div>
+ <span id="count">1 / 10 · The problem</span>
+ <button id="next" class="pri" aria-label="Next page"><span class="lbl">Next</span> →</button>
+</footer>
+
+<script>
+{
+/* Links: fill these in once they exist. Empty ones are hidden. */
+const LINKS = {
+  video: "",      // public YouTube link
+  repo: "",       // https://github.com/bottom-seal/racetrack
+  release: ""     // releases/latest
+};
+const link = (href, text, pri) => href ? `<a class="btn${pri ? ' pri' : ''}" href="${href}">${text}</a>` : '';
+document.getElementById('herolinks').innerHTML =
+  link(LINKS.video, 'Watch the demo (under 3 min)', true) + link(LINKS.repo, 'Source on GitHub') + link(LINKS.release, 'Download');
+document.getElementById('trylinks').innerHTML =
+  link(LINKS.release, 'Download the boot image', true) + link(LINKS.repo ? LINKS.repo + '/blob/main/docs/setup.md' : '', 'Setup guide') + link(LINKS.repo ? LINKS.repo + '/tree/main/marker' : '', 'Marker library guide');
+document.getElementById('toplinks').innerHTML = link(LINKS.repo, 'GitHub');
+
+document.getElementById('timeline').innerHTML = [
+  ['Step 1 · V1','External injector','An RP2040 Debug Probe running our firmware, wired to the Pi with 3 wires. 8 ns steps, controlled over USB at about 1 ms per command, with a fixed sweep. It found the race window first.','0 of 1,220 shots missed'],
+  ['Step 2 · V2','Move it inside the Pi','An 11-instruction program in the RP1 chip\'s PIO, driven by our own QNX user-space driver. 5 ns steps and no probe or wires. Same window as V1.','7–14 ns constant offset'],
+  ['Step 3','Adaptive search','Instead of sweeping every delay, a coarse pass and then dense shots only near the borders.','borders to ±0.07–0.09 µs'],
+  ['Step 4','Measure, then optimize','A crash-and-restart took about 13 ms, only 0.7 ms of it QNX. Opt-in speed-ups, each checked against a normal run.','3.87 s → about 0.2 s'],
+  ['Step 5','Package it','A marker library anyone can link, a ready boot image, a reproducible build, and a TLA+ model of the race.','v1.0.1 release'],
+].map(([v,b,t,e],i) => `<li class="${i===4?'on':''}"><span class="v">${v}</span><b>${b}</b><span>${t}</span><em>${e}</em></li>`).join('');
+document.getElementById('parts').innerHTML = [
+  ['Marker library','rt_mark() and friends: a header plus a static library, to make any QNX program testable'],
+  ['racetrack','The tool: injector driver, search, crash map, /dev/racetrack'],
+  ['Boot image','QNX 8.0 for the Pi 5 with everything included, to try it in 5 minutes'],
+].map(([a,b]) => `<div><b>${a}</b><span>${b}</span></div>`).join('');
+document.getElementById('endlinks').innerHTML = link(LINKS.video, 'Watch the demo', true) + link(LINKS.repo, 'Source on GitHub') + link(LINKS.release, 'Download');
+
+/* crash map data (µs) */
+const cluster = [[0,8,'L','LOST'],[8,13,'LC',''],[13,23,'C','CRASH'],[23,25,'CO',''],[25,60,'O','OK']];
+const band = (id, segs, max) => {
+  const el = document.getElementById(id);
+  el.insertAdjacentHTML('afterbegin', segs.map(([a,b,c,t]) => `<i class="${c}" style="flex:${b-a}">${t}</i>`).join(''));
+};
+band('bandA', cluster, 60);
+band('bandS', [[0,5,'O','OK'],[5,15,'X','CORRUPT'],[15,20,'L','LOST'],[20,25,'O','OK']], 25);
+band('bandP', [[0,2.3,'O',''],[2.3,17.3,'X','CORRUPT'],[17.3,25,'O','OK']], 25);
+
+const zone = d => d < 8 ? ['LOST','0 to 7 µs: the wake is ignored']
+  : d < 13 ? ['LOST or CRASH','8 to 12 µs: border, outcomes mix']
+  : d < 23 ? ['CRASH','13 to 22 µs: the handler draws on a just-unmapped framebuffer']
+  : d < 25 ? ['CRASH or OK','23 to 24 µs: border, outcomes mix']
+  : ['OK','25 to 60 µs: handled normally'];
+const delay = document.getElementById('delay');
+const setDelay = () => {
+  const d = +delay.value, [o, w] = zone(d), pct = d / 60 * 100 + '%';
+  document.getElementById('dval').textContent = d.toFixed(1) + ' µs';
+  document.getElementById('outA').textContent = o;
+  document.getElementById('outA').style.color = o === 'CRASH' ? 'var(--acc)' : '';
+  document.getElementById('whyA').textContent = w;
+  document.getElementById('ptrA').style.left = pct;
+  document.getElementById('ptrB').style.left = pct;
+};
+delay.addEventListener('input', setDelay);
+setDelay();
+
+/* speed-ups: [name, before, after, unit] */
+const sp = [
+  ['Delay written straight into the PIO (-X)', 18, 1.7, 'µs CPU per shot'],
+  ['Shorter wait before calling LOST (-W)', 20, 0.16, 'ms per LOST shot'],
+  ['Fast restart, no core dump (-F)', 13, 0.85, 'ms per crash'],
+  ['Program built with its libraries (static)', 0.8, 0.42, 'ms restart'],
+  ['Quick search (-Q)', 330, 47, 'shots'],
+  ['Search maths on a second thread', 35, 26, 'ms of maths'],
+];
+document.getElementById('speedbars').innerHTML = sp.map(([n,a,b,u]) => `<div class="bar">
+  <div class="t"><span>${n}</span><span>${a} → ${b} ${u}</span></div>
+  <div class="track"><i style="width:100%;background:var(--lost)"></i></div>
+  <div class="track"><i class="a" style="width:${Math.max(b/a*100,1.5)}%"></i></div></div>`).join('');
+
+document.getElementById('restart').innerHTML = [
+  ['Our harness · about 9 ms', 9, 'var(--lost)', '#111'],
+  ['Core dump · 3', 3, 'var(--ink)', 'var(--bg)'],
+  ['QNX', 0.7, 'var(--acc)', '#111'],
+].map(([t,v,bg,fg]) => `<i style="flex:${v};background:${bg};color:${fg}" title="${t}">${t}</i>`).join('');
+
+document.getElementById('feats').innerHTML = [
+  ['InterruptAttachEvent → pulse', 'Delivers the hardware wake to the program as a message'],
+  ['MsgSend · MsgReceive · name_attach', 'Marker, outcome reports and control between racetrack and the program'],
+  ['_NTO_CHF_FIXED_PRIORITY', 'Stops priority inheritance lowering the program’s priority mid-race'],
+  ['Resource manager', '/dev/racetrack: start a test with echo, read results with cat'],
+  ['slm', 'System Launch and Monitor restarts a crashed program automatically'],
+  ['posix_spawn · RLIMIT_CORE', 'Racetrack’s own fast restart, with no core dump under -F'],
+  ['tracelogger', 'Shows marker → unmap → wake handler → crash on the kernel’s own timeline'],
+  ['Custom IFS, BSP 738', 'The ready-to-boot image for the Pi 5'],
+  ['RP1 over PCIe, MSI-X vector 0', 'Our user-space driver for the RP1’s PIO and GPIO interrupts'],
+].map(([a,b]) => `<div><b>${a}</b><span>${b}</span></div>`).join('');
+
+
+
+
+
+/* hero: shots filling the map, coarse pass then dense near borders */
+const shots = document.getElementById('shots');
+shots.innerHTML = '<i></i>'.repeat(60);
+const cells = [...shots.children];
+const outcome = us => us < 8 ? 'L' : us < 13 ? (us % 2 ? 'L' : 'C') : us < 23 ? 'C' : us < 25 ? (us % 2 ? 'C' : 'O') : 'O';
+const color = {L:'var(--lost)', C:'var(--acc)', O:'var(--ok)'};
+const order = [];
+for (let i = 0; i < 60; i += 5) order.push(i);
+for (const i of [6,7,8,9,10,11,12,13,14,21,22,23,24,25,26,27]) if (!order.includes(i)) order.push(i);
+for (let i = 0; i < 60; i++) if (!order.includes(i)) order.push(i);
+const wt = document.getElementById('wakeTrace'), wl = document.getElementById('wakeLine'),
+      da = document.getElementById('dArrow'), dt = document.getElementById('dText');
+let k = 0;
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const step = () => {
+  if (k >= order.length) { k = 0; cells.forEach(c => { c.style.background = ''; c.classList.remove('ok'); }); }
+  const us = order[k++], x = 150 + us / 60 * 470;
+  cells[us].style.background = color[outcome(us)]; cells[us].classList.toggle('ok', outcome(us) === 'O');
+  wt.setAttribute('d', `M80 130 H${x} V98 H${x+10} V130 H630`);
+  wl.setAttribute('x1', x); wl.setAttribute('x2', x);
+  da.setAttribute('d', `M150 186 H${Math.max(x, 160)}`);
+  dt.setAttribute('x', Math.max((150 + x) / 2, 200));
+  dt.textContent = us.toFixed(3) + ' µs';
+};
+if (reduce) { order.forEach(us => { cells[us].style.background = color[outcome(us)]; cells[us].classList.toggle('ok', outcome(us) === 'O'); }); }
+else setInterval(step, 140);
+
+/* deck navigation */
+const deck = document.getElementById('deck');
+const slides = [...deck.querySelectorAll('.slide')];
+const dots = document.getElementById('dots');
+dots.innerHTML = slides.map((s,i) => `<button role="tab" aria-label="${s.getAttribute('aria-label')}" title="${s.getAttribute('aria-label')}" data-i="${i}"></button>`).join('');
+const prev = document.getElementById('prev'), next = document.getElementById('next'), count = document.getElementById('count');
+let cur = 0;
+const go = i => {
+  i = Math.max(0, Math.min(slides.length - 1, i));
+  deck.scrollTo({left: slides[i].offsetLeft - deck.offsetLeft, behavior: reduce ? 'auto' : 'smooth'});
+};
+const mark = i => {
+  if (i === cur && dots.children[i].getAttribute('aria-current')) return;
+  cur = i;
+  [...dots.children].forEach((d,j) => d.setAttribute('aria-current', j === i));
+  prev.disabled = i === 0; next.disabled = i === slides.length - 1;
+  count.textContent = `${i+1} / ${slides.length} · ${slides[i].getAttribute('aria-label')}`;
+  const h = '#' + slides[i].id;
+  if (location.hash !== h) { try { history.replaceState(null, '', h); } catch (e) {} }
+};
+const io = new IntersectionObserver(es => {
+  for (const e of es) if (e.isIntersecting) mark(slides.indexOf(e.target));
+}, {root: deck, threshold: 0.6});
+slides.forEach(s => io.observe(s));
+prev.addEventListener('click', () => go(cur - 1));
+next.addEventListener('click', () => go(cur + 1));
+dots.addEventListener('click', e => { const b = e.target.closest('button'); if (b) go(+b.dataset.i); });
+addEventListener('keydown', e => {
+  if (e.target.matches('input,textarea') || (e.key === ' ' && e.target.matches('button,a'))) return;
+  if (['ArrowRight','PageDown'].includes(e.key) || (e.key === ' ' && !e.shiftKey)) { e.preventDefault(); go(cur + 1); }
+  if (['ArrowLeft','PageUp'].includes(e.key) || (e.key === ' ' && e.shiftKey)) { e.preventDefault(); go(cur - 1); }
+  if (e.key === 'Home') go(0);
+  if (e.key === 'End') go(slides.length - 1);
+});
+const fromHash = () => { const i = slides.findIndex(s => '#' + s.id === location.hash); if (i >= 0) deck.scrollLeft = slides[i].offsetLeft - deck.offsetLeft; };
+addEventListener('hashchange', fromHash);
+addEventListener('resize', () => { deck.scrollLeft = slides[cur].offsetLeft - deck.offsetLeft; });
+mark(0); fromHash();
+}
+</script>
+</body>
+</html>

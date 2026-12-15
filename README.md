@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="VIDEO_LINK">Demo video (under 3 min)</a> ·
+  <a href="https://bottom-seal.github.io/racetrack/">Project website</a> ·
   <a href="docs/setup.md">Setup guide</a> ·
   <a href="marker/README.md">Marker library</a> ·
   <a href="../../releases/latest">Download</a>

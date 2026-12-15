@@ -436,8 +436,8 @@ svg text{font-family:Geist,system-ui,sans-serif}
 /* Links: fill these in once they exist. Empty ones are hidden. */
 const LINKS = {
   video: "",      // public YouTube link
-  repo: "",       // https://github.com/bottom-seal/racetrack
-  release: ""     // releases/latest
+  repo: "https://github.com/bottom-seal/racetrack",
+  release: "https://github.com/bottom-seal/racetrack/releases/latest"
 };
 const link = (href, text, pri) => href ? `<a class="btn${pri ? ' pri' : ''}" href="${href}">${text}</a>` : '';
 document.getElementById('herolinks').innerHTML =

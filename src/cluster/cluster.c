@@ -6,6 +6,8 @@
  *
  * -W: how long a cycle waits for the wake before it reports LOST or NOWAKE (default 20000 us). The
  *     wake comes at most ~35 us after the marker, so a shorter wait only ends a lost cycle sooner.
+ *     Up to 2000 us the wait polls (a timed block would end on the next 1 ms tick); racetrack
+ *     refuses a -W shorter than the sweep's last delay + 50 us.
  * -w: the wake pin. 27 (default) is the external injector's; 23 is driven by the PIO injector inside
  * RP1 (racetrack -I pio), which owns that pin's function: the cluster then only enables its edge
  * interrupt and does not reconfigure it (rt_open()).
@@ -48,6 +50,9 @@
 
 #define FB_SIZE         (64 * 1024)
 #define WAKE_TIMEOUT_US 20000u
+/* A wait of up to this long polls instead of blocking: a timed block ends on a clock tick (1 ms),
+ * so -W 100 would still last ~1-2 ms. Only the wait after SLEEPING polls, not the race window. */
+#define POLL_WAIT_NS    2000000ULL
 #define MAIN_PRIO       20
 #define WAKE_PRIO       30
 #define COLOR_GAUGES    0x20
@@ -176,8 +181,21 @@ static void naive_forget_old_wakes(void)
     }
 }
 
+static uint64_t poll_deadline(void)
+{
+    return ClockCycles() + wake_timeout_ns * rt_cycles_per_sec() / 1000000000ULL;
+}
+
 static int naive_wait_wake(void)
 {
+    if (wake_timeout_ns <= POLL_WAIT_NS) {
+        uint64_t deadline = poll_deadline();
+        do {
+            if (sem_trywait(&wake_sem) == 0)
+                return 1;
+        } while (ClockCycles() < deadline);
+        return 0;
+    }
     struct timespec deadline;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += (time_t)(wake_timeout_ns / 1000000000ULL);
@@ -218,16 +236,19 @@ static uint64_t ns_left(uint64_t deadline_cycles)
  * cycle's timeout is received by rt_serve() before the next RT_CYCLE and cannot satisfy a later cycle. */
 static int fixed_wait_wake(void)
 {
-    uint64_t deadline = ClockCycles() + wake_timeout_ns * rt_cycles_per_sec() / 1000000000ULL;
+    uint64_t deadline = poll_deadline();
+    int poll = wake_timeout_ns <= POLL_WAIT_NS;  /* MsgReceive with a zero timeout: returns at once */
     for (;;) {
         uint64_t left = ns_left(deadline);
         if (left == 0)
             return 0;
+        if (poll)
+            left = 0;
         TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, NULL, &left, NULL);
         union msg msg;
         int rcvid = MsgReceive(chid, &msg, sizeof msg, NULL);
         if (rcvid == -1) {
-            if (errno == ETIMEDOUT)
+            if (errno == ETIMEDOUT && !poll)
                 return 0;
             continue;
         }

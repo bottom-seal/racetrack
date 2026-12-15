@@ -61,6 +61,7 @@
 #define SHOT_REPLY_MS      500
 #define SETUP_REPLY_MS     300
 #define ARM_DELAY_US       2000      /* let the injector parse SHOT before the marker rises */
+#define WAKE_MARGIN_US     50        /* -W must be at least the last delay + this */
 #define INJ_STEP_NS        8         /* injector delay resolution (racetrack-injector 0.1, 125 MHz) */
 
 extern char **environ;
@@ -955,7 +956,9 @@ static void usage(const char *prog)
             "      -X: arm and collect each shot through the PIO FIFO window instead of firmware calls,\n"
             "      if the self-test proves it works (else the firmware, as without -X); delays <= 327 us\n"
             "  -W  the spawned cluster's wake timeout (cluster -W; default 20000 us): a LOST cycle ends\n"
-            "      after this long instead of 20 ms; does not change the race (the wake comes within ~35 us)\n"
+            "      after this long instead of 20 ms; does not change the race (the wake comes within ~35 us).\n"
+            "      At least the last delay + 50 us (e.g. -W 100 for sweeps to 50 us); up to 2000 the\n"
+            "      cluster polls for the wake instead of sleeping to the next 1 ms tick\n"
             "  -F  harness fast path for restarts, NOT the restart as originally measured: the target's\n"
             "      marker library skips gpio-rp1 when the pins are already set up, and racetrack polls\n"
             "      name_open() every 50 us instead of sleeping 1, 2, 4 .. ms; the restart line says -F\n"
@@ -1066,6 +1069,15 @@ static void parse_args(int argc, char **argv, struct options *o)
     }
     if (!o->daemon && (o->start_ns < 0 || o->stop_ns < o->start_ns || o->step_ns <= 0 || o->repeats <= 0))
         usage(argv[0]);
+    /* A cycle must not give up on the wake before it can come: at the delay, plus the wake latency
+     * (max seen ~5 us) and margin. The target's wait starts after the marker, so this is generous. */
+    long long min_wait_us = o->stop_ns / 1000 + WAKE_MARGIN_US;
+    if (o->wake_timeout && !o->daemon && strtoll(o->wake_timeout, NULL, 0) < min_wait_us) {
+        fprintf(stderr, "racetrack: -W %s us is shorter than the last delay + %d us (%lld us)%s\n", o->wake_timeout,
+                WAKE_MARGIN_US, min_wait_us, o->target_path ? ", continuing (-P target)" : "");
+        if (!o->target_path)
+            exit(2);
+    }
 }
 
 static void set_priority(void)

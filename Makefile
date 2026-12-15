@@ -106,5 +106,8 @@ marker-zip: $(MARKER_LIB) $(OUT)/pair
 	cp $(MARKER_LIB) build/$(MARKER_PKG)/lib/
 	cp marker/example/pair.c marker/example/Makefile build/$(MARKER_PKG)/example/
 	cp marker/README.md LICENSE build/$(MARKER_PKG)/
-	cd build && zip -qr $(MARKER_PKG).zip $(MARKER_PKG)
+	# same sources -> same zip: file times from the last commit, fixed order, no extra fields
+	T=$$(git log -1 --format=%cd --date=format:%Y%m%d%H%M.%S 2>/dev/null || echo 202601010000); \
+	  find build/$(MARKER_PKG) -exec touch -h -t $$T {} +
+	cd build && find $(MARKER_PKG) | LC_ALL=C sort | TZ=UTC zip -qX -D $(MARKER_PKG).zip -@
 	@echo "built build/$(MARKER_PKG).zip"

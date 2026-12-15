@@ -31,7 +31,8 @@ def main(argv):
     if len(args) != 1:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
-    rows = [r for r in csv.DictReader(open(args[0])) if r["mode"] == mode]
+    with open(args[0]) as f:  # skip racetrack's "#" run header lines
+        rows = [r for r in csv.DictReader(l for l in f if not l.startswith("#")) if r["mode"] == mode]
     measured = [(int(r["delay_ns"]), int(r["pi_delay_ns"]), r["result"]) for r in rows if r["pi_delay_ns"]]
     crash = [int(r["delay_ns"]) for r in rows if r["result"] == "CRASH"]
     if not measured:

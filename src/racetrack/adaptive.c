@@ -51,6 +51,7 @@ void ad_defaults(struct ad_params *p)
     p->se_target_ns = 0;
     for (int c = 0; c < AD_CLASSES; c++)
         p->cost_ms[c] = 0;
+    p->one_thread = 0;
     p->quick = 0;
 }
 

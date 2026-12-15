@@ -61,7 +61,7 @@ def read_counts(paths):
     for path in paths:
         n = 0
         with open(path, newline="") as f:
-            for row in csv.DictReader(f):
+            for row in csv.DictReader(l for l in f if not l.startswith("#")):  # racetrack's run header
                 mode, delay, result = row["mode"], int(row["delay_ns"]), row["result"]
                 by_delay = counts.setdefault(mode, {}).setdefault(delay, {})
                 by_delay[result] = by_delay.get(result, 0) + 1

@@ -72,6 +72,13 @@ static const char *const inj_names[INJ_STATUSES] = { "OK", "MISS", "TIMEOUT" };
 static int use_pio;     /* -I pio: the PIO injector instead of the serial one */
 static int pio_armed;   /* the current shot's delay reached the PIO SM */
 
+/* Any of -F's restart items still in effect after -Z: the restart times are then not the restart as
+ * originally measured, and the output says so. */
+static int fast_any(const struct options *o)
+{
+    return opt_on(o, OPT_PINCHECK) || opt_on(o, OPT_POLL) || opt_on(o, OPT_NOCORE);
+}
+
 /* The target process: the cluster, or a -P program. */
 struct cluster {
     const char *name;  /* service name */
@@ -525,7 +532,7 @@ static const char *spawn_cluster_args(const struct options *o, char **argv)
 static int cluster_spawn(struct cluster *c, const struct options *o)
 {
     char *argv[MAX_TARGET_ARGS + 6];
-    if (o->fast)  /* the marker library skips gpio-rp1 when the pins are already set up */
+    if (opt_on(o, OPT_PINCHECK))  /* the marker library skips gpio-rp1 when the pins are already set up */
         setenv(RT_FAST_PINS_ENV, "1", 1);
     else
         unsetenv(RT_FAST_PINS_ENV);
@@ -546,12 +553,12 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
     posix_spawn_file_actions_init(&fa);
     if (progress != stdout)
         posix_spawn_file_actions_adddup2(&fa, STDERR_FILENO, STDOUT_FILENO);
-    /* -F: no core dump for the target. dumper writes one on every crash (~3 ms, the process is not
-     * gone until it is written; speed2 E6). A child inherits its resource limits, so lower
+    /* -F (nocore): no core dump for the target. dumper writes one on every crash (~3 ms, the process
+     * is not gone until it is written; speed2 E6). A child inherits its resource limits, so lower
      * RLIMIT_CORE to 0 ("no core file", QNX setrlimit()) around the spawn only; dumper stays on for
      * every other process, racetrack included. */
     struct rlimit core_saved;
-    int core_off = o->fast && getrlimit(RLIMIT_CORE, &core_saved) == 0;
+    int core_off = opt_on(o, OPT_NOCORE) && getrlimit(RLIMIT_CORE, &core_saved) == 0;
     if (core_off) {
         struct rlimit none = core_saved;
         none.rlim_cur = 0;
@@ -632,11 +639,11 @@ static int cluster_connect(struct cluster *c, int timeout_ms, int fast)
  * cluster, and the cluster switch it on, before racetrack has switched it off for the crash. */
 static int cluster_start(struct cluster *c, const struct options *o)
 {
-    int rc;
+    int rc, poll = opt_on(o, OPT_POLL);
     if (o->external)
-        rc = cluster_connect(c, CONNECT_SLM_MS + (int)o->demo_ms, o->fast);
+        rc = cluster_connect(c, CONNECT_SLM_MS + (int)o->demo_ms, poll);
     else
-        rc = cluster_spawn(c, o) == -1 ? -1 : cluster_connect(c, CONNECT_MS, o->fast);
+        rc = cluster_spawn(c, o) == -1 ? -1 : cluster_connect(c, CONNECT_MS, poll);
     if (rc == 0)
         rp1_led_set(1);
     return rc;
@@ -976,10 +983,12 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
         p.cost_ms[SHOT_LOST] = p.cost_ms[SHOT_NOWAKE] = timeout_ms + 0.2;
         p.cost_ms[SHOT_CRASH] = 10.0;
         p.cost_ms[SHOT_CORRUPT] = 0.2;  /* the target replied, as for OK */
+        p.one_thread = !opt_on(o, OPT_THREADS);
         h.p = &p;
-        /* Without the restarter the restarts run inline, as for ad_search(): the same result. */
-        h.overlap = pthread_mutex_init(&h.mu, NULL) == 0 && pthread_cond_init(&h.cv, NULL) == 0 &&
-                    pthread_create(&h.restarter, NULL, restarter, &h) == 0;
+        /* Without the restarter (-Z overlap, or it can't start) the restarts run inline, as for
+         * ad_search(): the same result. */
+        h.overlap = opt_on(o, OPT_OVERLAP) && pthread_mutex_init(&h.mu, NULL) == 0 &&
+                    pthread_cond_init(&h.cv, NULL) == 0 && pthread_create(&h.restarter, NULL, restarter, &h) == 0;
     }
 
     static struct ad_result r;
@@ -1007,8 +1016,9 @@ static int hunt(struct cluster *c, const struct options *o, shot_fn on_shot, voi
         if (f == NULL) {
             fprintf(stderr, "racetrack: open %s: %s\n", o->summary_path, strerror(errno));
         } else {
+            write_run_header(f, o);
             fprintf(f, "racetrack -A%s%s, mode %s, injector %s\n", o->quick ? " -Q" : "",
-                    o->fast ? " -F (restarts without harness overhead)" : "", mode_tag(o), use_pio ? "pio" : o->tty);
+                    fast_any(o) ? " -F (restarts without harness overhead)" : "", mode_tag(o), use_pio ? "pio" : o->tty);
             ad_print_summary(f, &p, &r);
             fclose(f);
         }
@@ -1065,9 +1075,10 @@ static void usage(const char *prog)
     fprintf(stderr,
             "usage: %s -m naive|fixed -i <tty>|-I pio -s <start_ns> -e <stop_ns> -t <step_ns> -r <repeats>\n"
             "          [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms] [-W wake_timeout_us]\n"
+            "          [-X] [-F] [-O opt,...] [-Z opt,...] [--fast]\n"
             "       %s -d -i <tty>|-I pio [-m naive|fixed] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S] [-D demo_ms]\n"
             "       %s -m naive|fixed -i <tty>|-I pio -A -s <start_ns> -e <stop_ns> [-t coarse_step_ns] [-r k]\n"
-            "          [-R resolution_ns] [-J summary.txt] [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
+            "          [-Q] [-R resolution_ns] [-J summary.txt] [-o out.csv] [-a gap1_us -b gap2_us] [-c /usr/bin/cluster] [-S]\n"
             "       %s -P /path/prog [-N service] [-m mode] <injector, sweep or -A options> [-- prog args]\n"
             "       %s -I pio -T | -K shots\n"
             "  -P  drive this target program (uses libracetrack-marker) instead of the cluster: spawned with\n"
@@ -1091,9 +1102,24 @@ static void usage(const char *prog)
             "      At least the last delay + 50 us (e.g. -W 100 for sweeps to 50 us); up to 2000 the\n"
             "      cluster polls for the wake instead of sleeping to the next 1 ms tick\n"
             "  -F  harness fast path for restarts, NOT the restart as originally measured: the target's\n"
-            "      marker library skips gpio-rp1 when the pins are already set up, and racetrack polls\n"
-            "      name_open() every 50 us instead of sleeping 1, 2, 4 .. ms, and the target gets no\n"
-            "      core dump (RLIMIT_CORE 0: dumper's ~3 ms per crash); the restart line says -F\n"
+            "      marker library skips gpio-rp1 when the pins are already set up (pincheck), racetrack\n"
+            "      polls name_open() every 50 us instead of sleeping 1, 2, 4 .. ms (poll), and the target\n"
+            "      gets no core dump (nocore: RLIMIT_CORE 0, dumper's ~3 ms per crash); the restart line\n"
+            "      says -F while any of them is on\n"
+            "  Defaults are faithful: without the options below racetrack runs as the un-optimized original.\n"
+            "  -O  turn optimizations on, comma-separated (each has a side effect, docs/design.md):\n"
+            "        pincheck  skip gpio-rp1 at a start when the pins are already set up (a -F part)\n"
+            "        poll      busy-poll name_open() every 50 us, spins a core while waiting (a -F part)\n"
+            "        nocore    no core dump for the target (a -F part)\n"
+            "        overlap   -Q: compute the next shot while the target restarts (restarter thread)\n"
+            "        threads   -Q: the model update on two threads (same results; a 2nd core spins up\n"
+            "                  to 50 us per hand-off)\n"
+            "  -Z  turn these off again, comma-separated, after -F, -O and --fast\n"
+            "  --fast  preset: -X (with -I pio), -F, -O threads,overlap, and -W the last delay + 50 us\n"
+            "      rounded up to 100 us unless -W is given (not with -S). -Q stays separate: it trades\n"
+            "      precision for speed\n"
+            "  Every result file (CSV, -J) and the console start with '# racetrack <version> <argv>' and\n"
+            "  '# optimizations on: ... | off: ...'\n"
             "  -S  slm runs the cluster: connect to it, reconnect after a crash; -a -b -c are unused\n"
             "      and -m only labels the CSV (slm's config picks the mode)\n"
             "  -D  demo: wait demo_ms after a crash before the respawn, so the LED is seen off; with -S\n"
@@ -1105,6 +1131,39 @@ static void usage(const char *prog)
 const char *mode_tag(const struct options *o)
 {
     return o->mode ? o->mode : o->label;
+}
+
+int opt_on(const struct options *o, enum rt_opt k)
+{
+    return opt_active(o->opt_mask, o->quick, k);
+}
+
+#ifndef RT_VERSION
+#define RT_VERSION "unknown"
+#endif
+
+void write_run_header(FILE *f, const struct options *o)
+{
+    char opts[256];
+    fprintf(f, "# racetrack %s %s\n", RT_VERSION, o->cmdline ? o->cmdline : "");
+    fprintf(f, "# %s\n", opt_describe(opts, sizeof opts, o->opt_mask, o->quick, o->pio_direct, o->wake_timeout,
+                                      o->wake_auto));
+}
+
+/* argv joined by spaces (an argument with a space in quotes), for write_run_header(). */
+static const char *join_args(int argc, char **argv)
+{
+    static char line[1024];
+    size_t used = 0;
+    for (int i = 0; i < argc && used + 1 < sizeof line; i++) {
+        int quote = strchr(argv[i], ' ') != NULL || argv[i][0] == '\0';
+        int n = snprintf(line + used, sizeof line - used, "%s%s%s%s", i ? " " : "", quote ? "'" : "", argv[i],
+                         quote ? "'" : "");
+        if (n < 0)
+            break;
+        used += (size_t)n < sizeof line - used ? (size_t)n : sizeof line - used - 1;
+    }
+    return line;
 }
 
 /* -P / -N: the service name and the label for messages. Without them: the cluster, as always. The
@@ -1138,8 +1197,38 @@ static void parse_args(int argc, char **argv, struct options *o)
     *o = (struct options){ .gap1 = "10", .gap2 = "10", .cluster_path = "/usr/bin/cluster",
                            .start_ns = -1, .stop_ns = -1 };
     int opt;
-    while ((opt = getopt(argc, argv, "dSTAQXFm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:P:N:")) != -1) {
+    o->cmdline = join_args(argc, argv);
+    /* --fast, the preset: a long option, taken out before getopt() sees the rest. */
+    int n = 1;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) {  /* the -P target's own args: keep as they are */
+            while (i < argc)
+                argv[n++] = argv[i++];
+            break;
+        }
+        if (strcmp(argv[i], "--fast") == 0)
+            o->fast_preset = 1;
+        else
+            argv[n++] = argv[i];
+    }
+    argc = n;
+    argv[argc] = NULL;
+    char bad[32];
+    unsigned mask, on = 0, off = 0;
+    while ((opt = getopt(argc, argv, "dSTAQXFm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:P:N:O:Z:")) != -1) {
         switch (opt) {
+        case 'O':  /* several -O or -Z add up */
+        case 'Z':
+            if (opt_parse(optarg, &mask, bad, sizeof bad) == 0) {
+                *(opt == 'O' ? &on : &off) |= mask;
+            } else {
+                fprintf(stderr, "racetrack: -%c: unknown optimization '%s'; valid:", opt, bad);
+                for (int k = 0; k < OPT_COUNT; k++)
+                    fprintf(stderr, " %s", rt_opt_names[k]);
+                fprintf(stderr, " (comma-separated)\n");
+                exit(2);
+            }
+            break;
         case 'd': o->daemon = 1; break;
         case 'A': o->adaptive = 1; break;
         case 'Q': o->quick = 1; break;
@@ -1172,6 +1261,9 @@ static void parse_args(int argc, char **argv, struct options *o)
         default: usage(argv[0]);
         }
     }
+    o->opt_mask = opt_resolve(o->fast, o->fast_preset, on, off);
+    if (o->fast_preset && o->pio)
+        o->pio_direct = 1;  /* -X is the PIO injector's; with -i the preset leaves it out */
     o->target_args = argv + optind;
     o->n_target_args = argc - optind;
     if (target_names(o) == -1)
@@ -1204,6 +1296,12 @@ static void parse_args(int argc, char **argv, struct options *o)
     /* A cycle must not give up on the wake before it can come: at the delay, plus the wake latency
      * (max seen ~5 us) and margin. The target's wait starts after the marker, so this is generous. */
     long long min_wait_us = o->stop_ns / 1000 + WAKE_MARGIN_US;
+    if (o->fast_preset && !o->wake_timeout && !o->daemon && !o->external) {  /* -S: slm's cluster has its own */
+        static char wake[24];
+        snprintf(wake, sizeof wake, "%lld", opt_auto_wake_us(o->stop_ns));
+        o->wake_timeout = wake;
+        o->wake_auto = 1;
+    }
     if (o->wake_timeout && !o->daemon && strtoll(o->wake_timeout, NULL, 0) < min_wait_us) {
         fprintf(stderr, "racetrack: -W %s us is shorter than the last delay + %d us (%lld us)%s\n", o->wake_timeout,
                 WAKE_MARGIN_US, min_wait_us, o->target_path ? ", continuing (-P target)" : "");
@@ -1230,13 +1328,15 @@ static void install_signal_handlers(void)
     sigaction(SIGTERM, &sa, NULL);
 }
 
-static FILE *open_csv(const char *path)
+static FILE *open_csv(const struct options *o)
 {
+    const char *path = o->csv_path;
     FILE *csv = path ? fopen(path, "w") : stdout;
     if (csv == NULL) {
         fprintf(stderr, "racetrack: open %s: %s\n", path, strerror(errno));
         return NULL;
     }
+    write_run_header(csv, o);  /* '#' comment lines: CSV readers skip them */
     fprintf(csv, "shot,delay_ns,mode,result,pi_delay_ns,injector\n");
     return csv;
 }
@@ -1283,10 +1383,12 @@ int main(int argc, char **argv)
     }
     if (o.daemon)
         return device_run(&o);
-    FILE *csv = open_csv(o.csv_path);
+    FILE *csv = open_csv(&o);
     if (csv == NULL)
         return 1;
 
+    write_run_header(progress, &o);  /* the run header line, also on the console */
+    fflush(progress);
     struct csv_out out = { .f = csv, .mode = mode_tag(&o) };
     struct counts total = { 0 };
     struct restarts restarts = { 0 };
@@ -1301,6 +1403,6 @@ int main(int argc, char **argv)
         fprintf(progress, "restart (%s) %d: min %lld avg %lld max %lld us%s%s\n", o.external ? "slm" : "racetrack",
                 restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us,
                 o.demo_ms > 0 ? " (DEMO MODE: includes the demo delay, not real restart time)" : "",
-                o.fast ? " (-F: harness overhead removed, not the restart as originally measured)" : "");
+                fast_any(&o) ? " (-F: harness overhead removed, not the restart as originally measured)" : "");
     return 0;
 }

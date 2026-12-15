@@ -36,16 +36,23 @@
  *   the last crossing can be ~3 us apart), so it is reported as the whole range from the low end
  *   of x20's interval to the high end of x80's, and the summary says PLATEAU.
  *
- * Speed (the search's CPU time is on racetrack's critical path, between shots): the crossing table
- * is shared by edges with the same grid step, the 11 candidates are evaluated in one pass over the
- * cells on SIMD lanes and 3 threads, update() computes the moments in its pruning pass, and the
- * intervals use a radix sort. None of it changes an operation's order, so the shots and estimates
- * are the same as before (checked on the host test races, 1200 searches, identical output).
+ * Speed (the search's CPU time is on racetrack's critical path, between shots): the cells are kept
+ * as arrays (one per field), the crossing table is shared by edges with the same grid step, update()
+ * computes the moments in its pruning pass, and the intervals use a radix sort. The placement does
+ * not visit the cells once per candidate: a shot's B probability is linear in the two Phi values of
+ * its cell, Phi((x - m1) / s) and Phi((x - m2) / s), so every sum the placement needs (mass, mass x
+ * d and mass x d^2 of the outcome B, for each target crossing and for "plateau") is a sum over the
+ * 48 x 5 (m, s) pairs of Phi times that pair's share of the cells. One pass over the cells (bins())
+ * fills the 240 shares; each candidate then costs 240 x 8 multiply-adds instead of a pass over up
+ * to 28440 cells, on one thread (no helper threads, so no hand-offs between shots). Same quantities
+ * as summing cell by cell, rounded differently: the gains differ in the last bits, so on a near-tie
+ * a shot could go to the other candidate (on the host test races, 1400 searches: same shots and
+ * estimates as summing cell by cell, every one). Pruned cells keep w = 0 until a quarter of the
+ * cells are pruned (compact()); zeros change no sum.
  *
  * SPDX-License-Identifier: MIT
  */
 #include <math.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +63,7 @@
 #define QK_M 48             /* grid points for m1, m2 */
 #define QK_S 5              /* grid points for s */
 #define QK_H 5              /* grid points for h */
+#define QK_MS (QK_M * QK_S) /* (m, s) pairs: the Phi values a delay needs */
 #define QK_CELLS (QK_M * (QK_M - 1) / 2 * QK_S * QK_H + QK_M * QK_S)
 #define QK_CANDIDATES 11
 #define QK_LAPSE 0.02
@@ -92,23 +100,31 @@ static double phi(double z)
     return phi_table[i] + (phi_table[i + 1] - phi_table[i]) * (f - i);
 }
 
-/* One grid cell: steps at m[i1] <= m[i2] (i1 == i2: one probit step), s = qk_sigma[js],
- * h = qk_h[jh] (the B share between the steps); x[] its crossing delays; w its posterior mass. */
-struct cell {
-    unsigned char i1, i2, js, jh;
-    unsigned char plateau;           /* two steps with a flat stretch between them */
-    float h;                         /* qk_h[jh], 1 for one step */
-    float x[QK_Q];
-    double w;
-};
+static const int qk_target[] = { Q20, Q50, Q80 };   /* what the placement tries to pin down */
+#define QK_TARGETS (int)(sizeof qk_target / sizeof qk_target[0])
 
+/* What bins() sums per (m, s) pair, each weighted by the cell's mass and its share of that pair:
+ * mass, mass of plateau cells, mass x d and mass x d^2 for each target (d = x - mean). */
+enum { B_W, B_PLAT, B_D1, B_D2 = B_D1 + QK_TARGETS, B_N = B_D2 + QK_TARGETS };
+
+/* The posterior on the grid: cell k has steps at m[i1] <= m[i2] (i1 == i2: one probit step),
+ * s = qk_sigma[js], h = qk_h[jh] (the B share between the steps), crossing delays x[q][k] and
+ * posterior mass w[k]. One array per field, so the passes over the cells read only what they use. */
 struct post {
     double m0, dm;                   /* m grid: m0 + i dm */
-    int n;                           /* live cells */
-    struct cell c[QK_CELLS];
-    double t[QK_M][QK_S];            /* Phi((x - m) / s) at the delay set by at() */
+    int n;                           /* cells 0 .. n-1; a pruned one has w 0 until compact() */
+    int dead;                        /* of them pruned */
+    double w[QK_CELLS];
+    float x[QK_Q][QK_CELLS];
+    float h[QK_CELLS];               /* qk_h[jh], 1 for one step */
+    unsigned short k1[QK_CELLS], k2[QK_CELLS];   /* i1 * QK_S + js, i2 * QK_S + js: index into t */
+    unsigned char i1[QK_CELLS], i2[QK_CELLS], jh[QK_CELLS];
+    unsigned char plateau[QK_CELLS]; /* two steps with a flat stretch between them */
+    double t[QK_MS];                 /* Phi((x - m) / s) at the delay set by at() */
     double mean[QK_Q], var[QK_Q];    /* moments() of the live cells, kept current by update() */
-    double pmass;                    /* plateau_mass() of the live cells, likewise */
+    double pmass;                    /* plateau mass of the live cells, likewise */
+    double bin[QK_MS][B_N];          /* bins(): each (m, s) pair's share */
+    double tot[B_N];                 /* bins(): the same sums over all cells, unweighted by share */
 };
 
 /* z where h Phi(z) + (1 - h) Phi(z - d) = q (z in units of s from m1). */
@@ -156,152 +172,101 @@ static void post_init(struct post *g, double from, double to)
     crossings(g->dm);
     /* Prior: half the mass on one probit step, half on two steps with a plateau; flat within each. */
     double w1 = 0.5 / (QK_M * QK_S), w2 = 0.5 / (QK_M * (QK_M - 1) / 2 * QK_S * QK_H);
-    g->n = 0;
+    int n = 0;
     for (int i1 = 0; i1 < QK_M; i1++)
         for (int i2 = i1; i2 < QK_M; i2++)
             for (int js = 0; js < QK_S; js++)
-                for (int jh = 0; jh < (i1 == i2 ? 1 : QK_H); jh++) {
-                    struct cell *c = &g->c[g->n++];
-                    c->i1 = (unsigned char)i1;
-                    c->i2 = (unsigned char)i2;
-                    c->js = (unsigned char)js;
-                    c->jh = (unsigned char)jh;
-                    c->w = i1 == i2 ? w1 : w2;
-                    c->h = i1 == i2 ? 1.0f : (float)qk_h[jh];
-                    c->plateau = i1 != i2 && (i2 - i1) * g->dm - 4 * qk_sigma[js] >= QK_PLATEAU_NS;
+                for (int jh = 0; jh < (i1 == i2 ? 1 : QK_H); jh++, n++) {
+                    g->i1[n] = (unsigned char)i1;
+                    g->i2[n] = (unsigned char)i2;
+                    g->jh[n] = (unsigned char)jh;
+                    g->k1[n] = (unsigned short)(i1 * QK_S + js);
+                    g->k2[n] = (unsigned short)(i2 * QK_S + js);
+                    g->w[n] = i1 == i2 ? w1 : w2;
+                    g->h[n] = i1 == i2 ? 1.0f : (float)qk_h[jh];
+                    g->plateau[n] = i1 != i2 && (i2 - i1) * g->dm - 4 * qk_sigma[js] >= QK_PLATEAU_NS;
                     for (int q = 0; q < QK_Q; q++)
-                        c->x[q] = (float)(from + i1 * g->dm + qk_sigma[js] * z[i2 - i1][js][jh][q]);
+                        g->x[q][n] = (float)(from + i1 * g->dm + qk_sigma[js] * z[i2 - i1][js][jh][q]);
                 }
+    g->n = n;
+    g->dead = 0;
 }
 
-static void at(struct post *g, double x)
+/* t[i * QK_S + j] = Phi((x - m_i) / s_j). */
+static void phi_at(const struct post *g, double x, double t[QK_MS])
 {
     for (int i = 0; i < QK_M; i++)
         for (int j = 0; j < QK_S; j++)
-            g->t[i][j] = phi((x - (g->m0 + i * g->dm)) / qk_sigma[j]);
+            t[i * QK_S + j] = phi((x - (g->m0 + i * g->dm)) / qk_sigma[j]);
 }
 
-/* Probability of a B shot in cell c at the delay set by at(). */
-static double p_right(const struct post *g, const struct cell *c)
+/* Drops the pruned cells (w 0) for good. Until then they only add zeros to every sum, which
+ * changes no sum, so when this runs makes no difference to the numbers. */
+static void compact(struct post *g)
 {
-    double f = c->h * g->t[c->i1][c->js] + (1 - c->h) * g->t[c->i2][c->js];
-    return QK_LAPSE / 2 + (1 - QK_LAPSE) * f;
-}
-
-/* Helper threads: pool_run(fn) runs fn(0) on the caller and fn(1) .. fn(QK_BLOCKS - 1) on them, and
- * returns when all are done. Used only between shots (for the placement), never while a shot is
- * in flight. Each block does work of its own (its candidates) in the same order as one
- * thread would, so the numbers are the same. If the helpers can't be started, the caller runs every
- * block itself: the same numbers, only slower. */
-#define QK_BLOCKS 3
-
-static void (*pool_fn)(int b);
-static struct {
-    pthread_mutex_t mu;
-    pthread_cond_t go, done;
-    unsigned gen;   /* bumped per job */
-    int pending;    /* helper blocks not finished yet */
-    int started;    /* 1 = helpers running, -1 = failed to start */
-} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 };
-
-static void *helper(void *arg)
-{
-    int b = (int)(intptr_t)arg;
-    unsigned seen = 0;
-    pthread_mutex_lock(&pool.mu);
-    for (;;) {
-        while (pool.gen == seen)
-            pthread_cond_wait(&pool.go, &pool.mu);
-        seen = pool.gen;
-        pthread_mutex_unlock(&pool.mu);
-        pool_fn(b);
-        pthread_mutex_lock(&pool.mu);
-        if (--pool.pending == 0)
-            pthread_cond_signal(&pool.done);
+    int n = 0;
+    for (int k = 0; k < g->n; k++) {
+        if (g->w[k] == 0)
+            continue;
+        g->w[n] = g->w[k];
+        for (int q = 0; q < QK_Q; q++)
+            g->x[q][n] = g->x[q][k];
+        g->h[n] = g->h[k];
+        g->k1[n] = g->k1[k];
+        g->k2[n] = g->k2[k];
+        g->i1[n] = g->i1[k];
+        g->i2[n] = g->i2[k];
+        g->jh[n] = g->jh[k];
+        g->plateau[n] = g->plateau[k];
+        n++;
     }
-    return NULL;
-}
-
-static void pool_start(void)
-{
-    pool.started = -1;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    for (int b = 1; b < QK_BLOCKS; b++) {
-        pthread_t tid;
-        if (pthread_create(&tid, &attr, helper, (void *)(intptr_t)b) != 0) {
-            pthread_attr_destroy(&attr);
-            return;  /* helpers already started wait for a job that never comes: harmless */
-        }
-    }
-    pthread_attr_destroy(&attr);
-    pool.started = 1;
-}
-
-static void pool_run(void (*fn)(int b))
-{
-    pool_fn = fn;
-    if (pool.started == 0)
-        pool_start();
-    if (pool.started < 0) {
-        for (int b = 0; b < QK_BLOCKS; b++)
-            fn(b);
-        return;
-    }
-    pthread_mutex_lock(&pool.mu);
-    pool.pending = QK_BLOCKS - 1;
-    pool.gen++;
-    pthread_cond_broadcast(&pool.go);
-    pthread_mutex_unlock(&pool.mu);
-    fn(0);
-    pthread_mutex_lock(&pool.mu);
-    while (pool.pending > 0)
-        pthread_cond_wait(&pool.done, &pool.mu);
-    pthread_mutex_unlock(&pool.mu);
+    g->n = n;
+    g->dead = 0;
 }
 
 /* stats = 0: leave g->mean, var, pmass stale (the caller refresh()es after a batch of updates). */
 static void update(struct post *g, double x, int nleft, int nright, int stats)
 {
-    at(g, x);
+    phi_at(g, x, g->t);
     double s = 0;
     for (int k = 0; k < g->n; k++) {
-        double p = p_right(g, &g->c[k]);
+        /* probability of a B shot in cell k; 1 - h in float */
+        double p = QK_LAPSE / 2 + (1 - QK_LAPSE) * (g->h[k] * g->t[g->k1[k]] + (1 - g->h[k]) * g->t[g->k2[k]]);
+        double w = g->w[k];
         for (int i = 0; i < nleft; i++)   /* counts are 0 or 1: no pow() */
-            g->c[k].w *= 1 - p;
+            w *= 1 - p;
         for (int i = 0; i < nright; i++)
-            g->c[k].w *= p;
-        s += g->c[k].w;
+            w *= p;
+        g->w[k] = w;
+        s += w;
     }
-    /* Normalize and prune, and in the same pass (same cells, same order, so the same sums as
-     * separate passes) the moments and the plateau mass of what is left. */
-    int n = 0;
-    if (!stats) {
-        for (int k = 0; k < g->n; k++) {
-            g->c[k].w /= s;
-            if (g->c[k].w >= QK_PRUNE)
-                g->c[n++] = g->c[k];
-        }
-        g->n = n;
-        return;
-    }
+    /* Normalize and prune (w = 0), and in the same pass (same cells, same order, so the same sums
+     * as separate passes) the moments and the plateau mass of what is left. */
     double sw = 0, m[QK_Q] = { 0 }, m2[QK_Q] = { 0 }, pm = 0;
     for (int k = 0; k < g->n; k++) {
-        g->c[k].w /= s;
-        if (g->c[k].w >= QK_PRUNE) {
-            const struct cell *c = &g->c[n++];
-            g->c[n - 1] = g->c[k];
-            sw += c->w;
-            for (int q = 0; q < QK_Q; q++) {
-                m[q] += c->w * c->x[q];
-                m2[q] += c->w * (double)c->x[q] * c->x[q];
-            }
-            if (c->plateau)
-                pm += c->w;
+        if (g->w[k] == 0)
+            continue;
+        double w = g->w[k] / s;
+        if (w < QK_PRUNE) {
+            g->w[k] = 0;
+            g->dead++;
+            continue;
         }
+        g->w[k] = w;
+        if (!stats)
+            continue;
+        sw += w;
+        for (int q = 0; q < QK_Q; q++) {
+            m[q] += w * g->x[q][k];
+            m2[q] += w * (double)g->x[q][k] * g->x[q][k];
+        }
+        if (g->plateau[k])
+            pm += w;
     }
-    g->n = n;
+    if (4 * g->dead > g->n)
+        compact(g);
+    if (!stats)
+        return;
     g->pmass = pm;
     for (int q = 0; q < QK_Q; q++) {
         g->mean[q] = m[q] / sw;
@@ -315,11 +280,11 @@ static void moments(const struct post *g, double mean[QK_Q], double var[QK_Q])
 {
     double s = 0, m[QK_Q] = { 0 }, m2[QK_Q] = { 0 };
     for (int k = 0; k < g->n; k++) {
-        const struct cell *c = &g->c[k];
-        s += c->w;
+        double w = g->w[k];
+        s += w;
         for (int q = 0; q < QK_Q; q++) {
-            m[q] += c->w * c->x[q];
-            m2[q] += c->w * (double)c->x[q] * c->x[q];
+            m[q] += w * g->x[q][k];
+            m2[q] += w * (double)g->x[q][k] * g->x[q][k];
         }
     }
     for (int q = 0; q < QK_Q; q++) {
@@ -330,73 +295,72 @@ static void moments(const struct post *g, double mean[QK_Q], double var[QK_Q])
     }
 }
 
-static const int qk_target[] = { Q20, Q50, Q80 };   /* what the placement tries to pin down */
-#define QK_TARGETS (int)(sizeof qk_target / sizeof qk_target[0])
-
-/* All candidates of one placement step in one pass over the cells. Each candidate keeps its own sums
- * and adds the cells in the same order as a pass of its own would, so the gains are the same to the
- * last bit. The candidates (QK_LANES, padded) are split into blocks of QK_BLOCK: the inner loops run
- * on SIMD lanes, and each block runs on its own thread (cand_eval()), between shots only. */
-#define QK_LANES 12
-#define QK_BLOCK 4
-_Static_assert(QK_LANES == QK_BLOCK * QK_BLOCKS, "one candidate block per thread");
-
-struct cand {
-    double t[QK_M][QK_S][QK_LANES];  /* Phi((x - m) / s) per candidate, as at() */
-};
-
-static void cand_at(struct cand *cd, const struct post *g, const double x[QK_LANES])
+/* moments() and the plateau mass into g, after post_init() and the seeding. */
+static void refresh(struct post *g)
 {
-    for (int i = 0; i < QK_M; i++)
-        for (int j = 0; j < QK_S; j++)
-            for (int l = 0; l < QK_LANES; l++)
-                cd->t[i][j][l] = phi((x[l] - (g->m0 + i * g->dm)) / qk_sigma[j]);
+    moments(g, g->mean, g->var);
+    double s = 0;
+    for (int k = 0; k < g->n; k++)
+        if (g->plateau[k])
+            s += g->w[k];
+    g->pmass = s;
 }
 
-/* As p_right() for the candidates l0 .. l0 + QK_BLOCK - 1. */
-static inline void cand_p(const struct cand *cd, const struct cell *c, int l0, double p[QK_BLOCK])
+/* The shares for the placement. A cell's B probability at delay x is
+ *     p = l/2 + (1 - l) (h t[k1] + (1 - h) t[k2]),   t = Phi((x - m) / s),
+ * so for any per-cell value u:  sum_k w u p = l/2 sum_k w u + (1 - l) sum_b t[b] bin_u[b],  where
+ * bin_u[b] = sum of w u h over the cells with k1 == b plus w u (1 - h) over those with k2 == b. */
+static void bins(struct post *g)
 {
-    const double *t1 = &cd->t[c->i1][c->js][l0], *t2 = &cd->t[c->i2][c->js][l0];
-    double h = c->h, h2 = 1 - c->h;  /* 1 - c->h in float, as p_right() */
-    for (int l = 0; l < QK_BLOCK; l++)
-        p[l] = QK_LAPSE / 2 + (1 - QK_LAPSE) * (h * t1[l] + h2 * t2[l]);
-}
-
-/* Expected sum of the target variances after one shot at candidate l; pl[l] = probability it is A. */
-static void expected_var(const struct post *g, const struct cand *cd, int l0, const double mean[QK_Q],
-                         const double wt[QK_TARGETS], double v_out[QK_LANES], double pl[QK_LANES])
-{
-    double sa[QK_BLOCK] = { 0 }, sb[QK_BLOCK] = { 0 }, a1[QK_TARGETS][QK_BLOCK] = { { 0 } },
-           a2[QK_TARGETS][QK_BLOCK] = { { 0 } }, b1[QK_TARGETS][QK_BLOCK] = { { 0 } },
-           b2[QK_TARGETS][QK_BLOCK] = { { 0 } };
+    memset(g->bin, 0, sizeof g->bin);
+    memset(g->tot, 0, sizeof g->tot);
     for (int k = 0; k < g->n; k++) {
-        const struct cell *c = &g->c[k];
-        double p[QK_BLOCK], wa[QK_BLOCK], wb[QK_BLOCK];
-        cand_p(cd, c, l0, p);
-        for (int l = 0; l < QK_BLOCK; l++) {
-            wa[l] = c->w * (1 - p[l]);
-            wb[l] = c->w * p[l];
-            sa[l] += wa[l];
-            sb[l] += wb[l];
-        }
+        double w = g->w[k], u[B_N];
+        if (w == 0)
+            continue;
+        u[B_W] = w;
+        u[B_PLAT] = g->plateau[k] ? w : 0;
         for (int t = 0; t < QK_TARGETS; t++) {
-            double d = c->x[qk_target[t]] - mean[qk_target[t]];
-            for (int l = 0; l < QK_BLOCK; l++) {
-                a1[t][l] += wa[l] * d;
-                a2[t][l] += wa[l] * d * d;
-                b1[t][l] += wb[l] * d;
-                b2[t][l] += wb[l] * d * d;
-            }
+            double d = g->x[qk_target[t]][k] - g->mean[qk_target[t]];
+            u[B_D1 + t] = w * d;
+            u[B_D2 + t] = w * d * d;
         }
+        double h1 = g->h[k], h2 = 1 - g->h[k];
+        double *b1 = g->bin[g->k1[k]], *b2 = g->bin[g->k2[k]];
+        for (int j = 0; j < B_N; j++) {
+            g->tot[j] += u[j];
+            b1[j] += h1 * u[j];
+        }
+        if (h2 != 0)  /* one step: k2 == k1 and h 1 */
+            for (int j = 0; j < B_N; j++)
+                b2[j] += h2 * u[j];
     }
-    for (int l = 0; l < QK_BLOCK; l++) {
-        double v = 0;
-        for (int t = 0; t < QK_TARGETS; t++)
-            v += wt[t] * ((sa[l] > 0 ? a2[t][l] - a1[t][l] * a1[t][l] / sa[l] : 0) +
-                          (sb[l] > 0 ? b2[t][l] - b1[t][l] * b1[t][l] / sb[l] : 0));
-        pl[l0 + l] = sa[l] / (sa[l] + sb[l]);
-        v_out[l0 + l] = v / (sa[l] + sb[l]);
+}
+
+/* sum_k w u p for every u of bins(), at the delay whose Phi values are t. */
+static void b_sums(const struct post *g, const double t[QK_MS], double out[B_N])
+{
+    double acc[B_N] = { 0 };
+    for (int b = 0; b < QK_MS; b++)
+        for (int j = 0; j < B_N; j++)
+            acc[j] += t[b] * g->bin[b][j];
+    for (int j = 0; j < B_N; j++)
+        out[j] = QK_LAPSE / 2 * g->tot[j] + (1 - QK_LAPSE) * acc[j];
+}
+
+/* Expected sum of the target variances after one shot at the delay whose Phi values are t;
+ * *pa = probability the shot is A. */
+static double expected_var(const struct post *g, const double t[QK_MS], const double wt[QK_TARGETS], double *pa)
+{
+    double b[B_N];
+    b_sums(g, t, b);
+    double sb = b[B_W], sa = g->tot[B_W] - sb, v = 0;
+    for (int k = 0; k < QK_TARGETS; k++) {
+        double b1 = b[B_D1 + k], b2 = b[B_D2 + k], a1 = g->tot[B_D1 + k] - b1, a2 = g->tot[B_D2 + k] - b2;
+        v += wt[k] * ((sa > 0 ? a2 - a1 * a1 / sa : 0) + (sb > 0 ? b2 - b1 * b1 / sb : 0));
     }
+    *pa = sa / (sa + sb);
+    return v / (sa + sb);
 }
 
 static double entropy(double p)
@@ -404,71 +368,17 @@ static double entropy(double p)
     return p <= 0 || p >= 1 ? 0 : -p * log(p) - (1 - p) * log(1 - p);
 }
 
-/* Expected information (nats) one shot at candidate l gives about "is there a plateau"; pl as above. */
-static void plateau_info(const struct post *g, const struct cand *cd, int l0, double info[QK_LANES],
-                         double pl[QK_LANES])
+/* Expected information (nats) one shot at the delay whose Phi values are t gives about "is there a
+ * plateau"; *pa as above. */
+static double plateau_info(const struct post *g, const double t[QK_MS], double *pa)
 {
-    double wp = 0, wn = 0, wpb[QK_BLOCK] = { 0 }, wnb[QK_BLOCK] = { 0 };
-    for (int k = 0; k < g->n; k++) {
-        const struct cell *c = &g->c[k];
-        double p[QK_BLOCK];
-        cand_p(cd, c, l0, p);
-        if (c->plateau) {
-            wp += c->w;
-            for (int l = 0; l < QK_BLOCK; l++)
-                wpb[l] += c->w * p[l];
-        } else {
-            wn += c->w;
-            for (int l = 0; l < QK_BLOCK; l++)
-                wnb[l] += c->w * p[l];
-        }
-    }
-    for (int l = 0; l < QK_BLOCK; l++) {
-        double s = wp + wn, pp = wp / s, bp = wp > 0 ? wpb[l] / wp : 0, bn = wn > 0 ? wnb[l] / wn : 0;
-        pl[l0 + l] = 1 - (wpb[l] + wnb[l]) / s;
-        info[l0 + l] = entropy(pp * bp + (1 - pp) * bn) - pp * entropy(bp) - (1 - pp) * entropy(bn);
-    }
-}
-
-/* One placement step's evaluation, shared with the helper threads. */
-static struct {
-    const struct post *g;
-    const struct cand *cd;
-    const double *mean, *wt;
-    int ask;
-    double *val, *pl;
-} job;
-
-static void run_block(int b)
-{
-    if (job.ask)
-        plateau_info(job.g, job.cd, b * QK_BLOCK, job.val, job.pl);
-    else
-        expected_var(job.g, job.cd, b * QK_BLOCK, job.mean, job.wt, job.val, job.pl);
-}
-
-static void cand_eval(const struct post *g, const struct cand *cd, const double mean[QK_Q],
-                      const double wt[QK_TARGETS], int ask, double val[QK_LANES], double pl[QK_LANES])
-{
-    job.g = g;
-    job.cd = cd;
-    job.mean = mean;
-    job.wt = wt;
-    job.ask = ask;
-    job.val = val;
-    job.pl = pl;
-    pool_run(run_block);
-}
-
-/* moments() and the plateau mass into g, after post_init() and the seeding. */
-static void refresh(struct post *g)
-{
-    moments(g, g->mean, g->var);
-    double s = 0;
-    for (int k = 0; k < g->n; k++)
-        if (g->c[k].plateau)
-            s += g->c[k].w;
-    g->pmass = s;
+    double b[B_N];
+    b_sums(g, t, b);
+    double wp = g->tot[B_PLAT], wn = g->tot[B_W] - wp, wpb = b[B_PLAT], wnb = b[B_W] - wpb;
+    double s = wp + wn, pp = wp / s;
+    double bp = wp > 0 ? fmin(fmax(wpb / wp, 0), 1) : 0, bn = wn > 0 ? fmin(fmax(wnb / wn, 0), 1) : 0;
+    *pa = 1 - (wpb + wnb) / s;
+    return entropy(pp * bp + (1 - pp) * bn) - pp * entropy(bp) - (1 - pp) * entropy(bn);
 }
 
 static double target_var(const double var[QK_Q], const double wt[QK_TARGETS])
@@ -477,6 +387,13 @@ static double target_var(const double var[QK_Q], const double wt[QK_TARGETS])
     for (int t = 0; t < QK_TARGETS; t++)
         v += wt[t] * var[qk_target[t]];
     return v;
+}
+
+static double seconds_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
 static long long snap_q(const struct ad_params *p, double d)
@@ -496,9 +413,14 @@ struct qsearch {
     int *cls, n, cap;
 };
 
+/* One shot and its log line; their times go to r->shot_seconds and r->log_seconds, so the search's
+ * own time is what is left of r->seconds. */
 static int take(struct qsearch *s, long long d, long *phase)
 {
+    double t0 = seconds_now();
     int c = s->shot(s->arg, d);
+    double t1 = seconds_now();
+    s->r->shot_seconds += t1 - t0;
     if (c < 0 || c >= AD_CLASSES) {
         s->r->stopped = 1;
         return -1;
@@ -519,6 +441,7 @@ static int take(struct qsearch *s, long long d, long *phase)
     if (s->p->log) {
         fprintf(s->p->log, "quick %lld ns: %s\n", d, s->p->names ? s->p->names[c] : "?");
         fflush(s->p->log);
+        s->r->log_seconds += seconds_now() - t1;
     }
     return c;
 }
@@ -546,7 +469,7 @@ static void sort_by_x(const struct post *g, int q, int *idx)
     static uint32_t key[QK_CELLS], key_tmp[QK_CELLS];
     for (int k = 0; k < g->n; k++) {
         idx[k] = k;
-        key[k] = float_key(g->c[k].x[q]);
+        key[k] = float_key(g->x[q][k]);
     }
     int *src = idx, *dst = tmp;
     uint32_t *ksrc = key, *kdst = key_tmp;
@@ -578,15 +501,16 @@ static void interval(const struct post *g, int q, double *lo, double *hi)
 {
     static int idx[QK_CELLS];
     sort_by_x(g, q, idx);
+    const float *x = g->x[q];
     double s = 0, quant = g->dm / sqrt(12);
-    *lo = *hi = g->c[idx[g->n - 1]].x[q];
+    *lo = *hi = x[idx[g->n - 1]];
     for (int k = 0; k < g->n; k++) {
         double before = s;
-        s += g->c[idx[k]].w;
+        s += g->w[idx[k]];
         if (before < 0.025 && s >= 0.025)
-            *lo = g->c[idx[k]].x[q];
+            *lo = x[idx[k]];
         if (before < 0.975 && s >= 0.975) {
-            *hi = g->c[idx[k]].x[q];
+            *hi = x[idx[k]];
             break;
         }
     }
@@ -604,15 +528,15 @@ static void report(const struct post *g, struct ad_edge *e)
         interval(g, q, &lo[q], &hi[q]);
     double pp = 0, ph = 0, pm1 = 0, pm2 = 0, edge_mass = 0;
     for (int k = 0; k < g->n; k++) {
-        const struct cell *c = &g->c[k];
-        if (c->i2 == QK_M - 1 || c->i1 == 0)
-            edge_mass += c->w;
-        if (!c->plateau)
+        double w = g->w[k];
+        if (g->i2[k] == QK_M - 1 || g->i1[k] == 0)
+            edge_mass += w;
+        if (!g->plateau[k])
             continue;
-        pp += c->w;
-        ph += c->w * qk_h[c->jh];
-        pm1 += c->w * (g->m0 + c->i1 * g->dm);
-        pm2 += c->w * (g->m0 + c->i2 * g->dm);
+        pp += w;
+        ph += w * qk_h[g->jh[k]];
+        pm1 += w * (g->m0 + g->i1[k] * g->dm);
+        pm2 += w * (g->m0 + g->i2[k] * g->dm);
     }
     e->onset_ns = llround((lo[Q20] + hi[Q20]) / 2);
     e->onset_se_ns = llround((hi[Q20] - lo[Q20]) / 4);
@@ -641,7 +565,6 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
     if (r->n_edges == AD_MAX_EDGES)
         return;
     static struct post g;
-    static struct cand cd;
     double half = (double)p->coarse_step_ns;  /* a noisy coarse shot can put the edge one step off */
     double from = (double)lo - half, to = (double)hi + half;
     post_init(&g, from, to);
@@ -675,19 +598,15 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
          * the shots go to x20 and x80. */
         double wt[QK_TARGETS] = { 1, 1 - pm, 1 };
         double now = target_var(var, wt), best = -1, best_x = mean[Q50];
-        double xs[QK_LANES], val[QK_LANES], pl[QK_LANES];
-        for (int l = 0; l < QK_LANES; l++) {  /* lanes past the last candidate repeat it, unused */
-            int c = l < QK_CANDIDATES ? l : QK_CANDIDATES - 1;
-            xs[l] = c0 + (c1 - c0) * c / (QK_CANDIDATES - 1);
-        }
-        cand_at(&cd, &g, xs);
-        cand_eval(&g, &cd, mean, wt, ask, val, pl);
+        bins(&g);
         for (int c = 0; c < QK_CANDIDATES; c++) {
-            double gain = ask ? val[c] : now - val[c];
-            double cost = ask ? 1 : pl[c] * shot_cost(p, a) + (1 - pl[c]) * shot_cost(p, b);
+            double x = c0 + (c1 - c0) * c / (QK_CANDIDATES - 1), t[QK_MS], pa;
+            phi_at(&g, x, t);
+            double gain = ask ? plateau_info(&g, t, &pa) : now - expected_var(&g, t, wt, &pa);
+            double cost = ask ? 1 : pa * shot_cost(p, a) + (1 - pa) * shot_cost(p, b);
             if (gain / cost > best) {
                 best = gain / cost;
-                best_x = xs[c];
+                best_x = x;
             }
         }
         long long d = snap_q(p, best_x);
@@ -699,16 +618,10 @@ static void edge(struct qsearch *s, int a, long long lo, int b, long long hi)
         memcpy(mean, g.mean, sizeof mean);
         memcpy(var, g.var, sizeof var);
     }
+    compact(&g);
     struct ad_edge *e = &r->edges[r->n_edges++];
     *e = (struct ad_edge){ .left = a, .right = b, .lo_ns = lo, .hi_ns = hi };
     report(&g, e);
-}
-
-static double seconds_now(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
 int ad_search_quick(const struct ad_params *p, ad_shot_fn shot, void *arg, struct ad_result *r)

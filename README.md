@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="VIDEO_LINK">Demo video (under 3 min)</a> ·
+  <a href="https://www.youtube.com/watch?v=DamjTBA9j8c">Demo video (under 3 min)</a> ·
   <a href="https://bottom-seal.github.io/racetrack/">Project website</a> ·
   <a href="docs/setup.md">Setup guide</a> ·
   <a href="marker/README.md">Marker library</a> ·
@@ -48,7 +48,7 @@ We don't know what OS those clusters run, and we did not reproduce Ford's code. 
 
 The LED shows whether our test program (a stand-in for an instrument cluster) is alive. With the race-prone version, every shot inside the window crashes it, and it is restarted, so the LED blinks off (the demo slows each restart to 1 s so you can see it). With the control version, the LED stays lit: 100 of 100 shots in the clip, and 90,300 shots across the whole 0 to 30 µs range in a longer run ([results/card-check/summary.md](results/card-check/summary.md)).
 
-▶ **Full demo video:** [VIDEO_LINK](VIDEO_LINK)
+▶ **Full demo video:** [Watch on YouTube](https://www.youtube.com/watch?v=DamjTBA9j8c)
 
 ## Results
 

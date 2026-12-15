@@ -7,7 +7,9 @@
 #define RACETRACK_H
 
 #include <signal.h>
+#include <stdio.h>
 
+#include "opts.h"
 #include "racetrack/marker_proto.h"
 
 /* A shot's class is the target's outcome (enum rt_result), CRASH when the target died. Names come
@@ -48,6 +50,10 @@ struct options {
     int fast;          /* -F: harness fast path for restarts (pins check, tight name_open polling) */
     int adaptive;      /* -A: adaptive search (adaptive.c) instead of the uniform sweep */
     int quick;         /* -Q: with -A, the quick search (quick.c) */
+    int fast_preset;   /* --fast: -X (with -I pio), -F, -O threads,overlap, -W auto */
+    int wake_auto;     /* --fast set wake_timeout (no -W given) */
+    unsigned opt_mask; /* the optimizations asked for (-F, -O, --fast, minus -Z), OPT_BIT() (opts.h) */
+    const char *cmdline;       /* racetrack's own command line, for the result files */
     long long resolution_ns;   /* -R: bisection target with -A */
     const char *summary_path;  /* -J: also write the -A summary here */
 };
@@ -76,6 +82,13 @@ typedef int (*shot_fn)(void *arg, long long delay_ns, const struct shot *s);
 
 /* The CSV mode column: -m, or the target's name if a -P target got no -m. */
 const char *mode_tag(const struct options *o);
+
+/* Whether optimization k (opts.h) is in effect for this run. */
+int opt_on(const struct options *o, enum rt_opt k);
+
+/* The two comment lines every result file starts with: "# racetrack <version> <argv>" and
+ * "# optimizations on: ... | off: ...". */
+void write_run_header(FILE *f, const struct options *o);
 
 /* Starts a cluster in o->mode (or the -P target), sweeps, stops the cluster. With o->external it only connects to the
  * cluster slm runs, reconnects after each crash, and leaves the cluster running at the end.

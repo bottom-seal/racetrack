@@ -31,9 +31,17 @@ $(OUT)/sensorlog: $(OBJ)/targets/sensorlog/sensorlog.o $(MARKER_LIB)
 # skips the dynamic loader, ~0.3 ms of the ~0.8 ms on the Pi (results/speed2). The default stays dynamic.
 $(OUT)/cluster-static: $(OBJ)/cluster/cluster.o $(MARKER_LIB)
 	$(CC) $(LDFLAGS) -static -o $@ $^
-$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(COMMON_OBJS) $(OBJ)/libmarker/marker_proto.o \
+$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(OBJ)/racetrack/opts.o $(COMMON_OBJS) $(OBJ)/libmarker/marker_proto.o \
                   $(OBJ)/common/inj_pio.o $(OBJ)/common/rp1_pio.o $(OBJ)/common/rp1_fw.o
 $(OUT)/racetrack: LDLIBS = -lm
+# The version in the result files' header (# racetrack <version> <argv>): git describe, rewritten
+# only when it changes, so racetrack.o is rebuilt for a new commit.
+RT_VERSION := $(shell git describe --always --dirty 2>/dev/null || echo unknown)
+$(OBJ)/version.txt: FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(RT_VERSION)' | cmp -s - $@ || echo '$(RT_VERSION)' > $@
+$(OBJ)/racetrack/racetrack.o: $(OBJ)/version.txt
+$(OBJ)/racetrack/racetrack.o: CFLAGS += -DRT_VERSION='"$(RT_VERSION)"'
 $(OUT)/pio_blink: $(OBJ)/pio_blink/pio_blink.o $(OBJ)/common/rp1_fw.o $(OBJ)/common/rp1_pio.o
 
 $(PROGRAMS) $(TARGETS):
@@ -45,14 +53,20 @@ $(OBJ)/%.o: src/%.c $(HEADERS)
 
 # Host-side unit test of the adaptive search (plain gcc, no QNX): a simulated noisy race.
 HOSTCC = gcc
-test-host: build/host/adaptive_test build/host/marker_proto_test build/host/sensorlog_test
+test-host: build/host/adaptive_test build/host/marker_proto_test build/host/sensorlog_test build/host/opts_test
 	build/host/adaptive_test
+	build/host/opts_test
+	sh tools/csv-header-test.sh
 	build/host/marker_proto_test
 	build/host/sensorlog_test
 
 build/host/adaptive_test: test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c src/racetrack/adaptive.h
 	@mkdir -p $(dir $@)
 	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -o $@ test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c -lm -pthread
+
+build/host/opts_test: test/opts_test.c src/racetrack/opts.c src/racetrack/opts.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -o $@ test/opts_test.c src/racetrack/opts.c
 
 build/host/marker_proto_test: test/marker_proto_test.c src/libmarker/marker_proto.c src/libmarker/racetrack/marker_proto.h
 	@mkdir -p $(dir $@)
@@ -65,5 +79,6 @@ build/host/sensorlog_test: test/sensorlog_test.c src/targets/sensorlog/record.h 
 clean:
 	rm -rf build
 
-.PHONY: all clean test-host
+.PHONY: all clean test-host FORCE
+FORCE:
 .SECONDARY:

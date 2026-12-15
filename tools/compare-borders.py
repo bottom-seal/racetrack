@@ -184,7 +184,7 @@ def main(argv):
         return 2
     shots = {}
     with open(args[1]) as f:
-        for r in csv.DictReader(f):
+        for r in csv.DictReader(l for l in f if not l.startswith("#")):  # racetrack's run header
             if r["mode"] != mode:
                 continue
             shots.setdefault(int(r["delay_ns"]), []).append(r["result"])

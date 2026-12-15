@@ -242,11 +242,12 @@ static inline void bin_add(const struct post *g, int k, double w, const double r
 /* A helper thread for update(): pool_run(fn) runs fn(0) on the caller and fn(1) on the helper, and
  * returns when both are done. Between shots only. Each side spins up to QK_SPIN_US for the other
  * before it blocks on a condvar: update() hands off twice in a row, and a condvar wake-up can cost
- * as much as a half pass. If the helper can't be started, the caller runs both halves itself: the
- * same numbers, only slower. */
+ * as much as a half pass. If the helper can't be started, or with pool_one (racetrack -Z threads),
+ * the caller runs both halves itself: the same numbers, only slower. */
 #define QK_SPIN_US 50
 
 static void (*pool_fn)(int b);
+static int pool_one;  /* ad_params.one_thread of the running search */
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t go, done;
@@ -294,6 +295,11 @@ static void *helper(void *arg)
 static void pool_run(void (*fn)(int b))
 {
     pool_fn = fn;
+    if (pool_one) {
+        fn(0);
+        fn(1);
+        return;
+    }
     if (pool.started == 0) {
         pthread_attr_t attr;
         pthread_t tid;
@@ -823,6 +829,7 @@ int ad_search_quick(const struct ad_params *p, ad_shot_fn shot, void *arg, struc
     double t0 = seconds_now();
     memset(r, 0, sizeof *r);
     phi_init();
+    pool_one = p->one_thread;
 
     long long step = p->coarse_step_ns > 0 ? p->coarse_step_ns : 1;
     int n = (int)((p->stop_ns - p->start_ns + step - 1) / step) + 1, done = 0;

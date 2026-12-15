@@ -313,6 +313,65 @@ static void run_quick(const char *what, ad_shot_fn fn, void *race, const struct 
     check(right_edges >= seeds * 9 / 10, "quick: edges right in >= 90 % of the seeds", 0);
 }
 
+/* One quick search's footprint: the delays shot, in order, folded into a hash. */
+struct recorded {
+    struct timed t;
+    uint64_t hash;
+    long n;
+};
+
+static int recorded_shot(void *arg, long long d)
+{
+    struct recorded *rec = arg;
+    rec->hash = (rec->hash ^ (uint64_t)d) * 0x100000001b3ull;
+    rec->n++;
+    return timed_shot(&rec->t, d);
+}
+
+/* racetrack -O threads (two threads in update()) against one thread: every shot and every reported
+ * number must be the same, bit for bit (the same halves, added the same way). */
+static void threads_identical(const char *what, ad_shot_fn fn, void *race, const double *cost_ms, int seeds)
+{
+    int same = 0;
+    for (int seed = 1; seed <= seeds; seed++) {
+        static struct ad_result r[2];
+        struct recorded rec[2];
+        for (int one = 0; one < 2; one++) {
+            struct ad_params p;
+            ad_defaults(&p);
+            p.start_ns = 0;
+            p.stop_ns = 30000;
+            p.names = names;
+            p.coarse_step_ns = 3000;
+            p.quick = 1;
+            p.one_thread = one;
+            p.log = NULL;
+            for (int c = 0; c < AD_CLASSES; c++)
+                p.cost_ms[c] = cost_ms[c];
+            rec[one] = (struct recorded){ { fn, race, cost_ms, 0 }, 0xcbf29ce484222325ull, 0 };
+            rng = 0x9e3779b97f4a7c15ull * (uint64_t)seed;
+            ad_search_quick(&p, recorded_shot, &rec[one], &r[one]);
+        }
+        int ok = rec[0].hash == rec[1].hash && rec[0].n == rec[1].n && r[0].n_edges == r[1].n_edges &&
+                 r[0].n_zones == r[1].n_zones && r[0].shots == r[1].shots;
+        for (int i = 0; ok && i < r[0].n_edges; i++) {  /* field by field: struct padding is not compared */
+            const struct ad_edge *a = &r[0].edges[i], *b = &r[1].edges[i];
+            ok = a->left == b->left && a->right == b->right && a->lo_ns == b->lo_ns && a->hi_ns == b->hi_ns &&
+                 a->p90_ns == b->p90_ns && a->p50_ns == b->p50_ns && a->p10_ns == b->p10_ns && a->se_ns == b->se_ns &&
+                 a->grid_step_ns == b->grid_step_ns && a->sharp == b->sharp && a->clipped == b->clipped &&
+                 a->onset_ns == b->onset_ns && a->onset_se_ns == b->onset_se_ns && a->plateau_p == b->plateau_p &&
+                 a->plateau == b->plateau && a->plateau_pct == b->plateau_pct &&
+                 a->plateau_from_ns == b->plateau_from_ns && a->plateau_to_ns == b->plateau_to_ns;
+        }
+        for (int i = 0; ok && i < r[0].n_zones; i++)
+            ok = r[0].zones[i].cls == r[1].zones[i].cls && r[0].zones[i].from_ns == r[1].zones[i].from_ns &&
+                 r[0].zones[i].to_ns == r[1].zones[i].to_ns;
+        check(ok, "quick: threads on and off give the same shots and results", seed);
+        same += ok;
+    }
+    printf("  %s: update() on 2 threads vs 1: identical shots and results in %d/%d seeds\n", what, same, seeds);
+}
+
 static struct truth probit_truth(const struct race *race)
 {
     struct truth t = { race->n_edges, { race->cls[0], race->cls[1], race->cls[2] }, { 0 }, { { 0 } } };
@@ -443,6 +502,11 @@ int main(void)
             run_quick("w1000", curve_shot, (void *)curves[i], &t, cost_w1000, 100, 50, 0);
         }
     }
+    printf("racetrack -O threads (the maths thread) on vs off\n");
+    threads_identical("race 4, w1000", simulated_shot, (void *)&wide, cost_w1000, 50);
+    threads_identical("race 5, 20 ms LOST", simulated_shot, (void *)&narrow, cost_default, 50);
+    threads_identical("race 6, w1000", curve_shot, (void *)&measured, cost_w1000, 50);
+    threads_identical("race 7, w1000", curve_shot, (void *)&low, cost_w1000, 50);
     printf("\n");
     printf("%s (%d failed checks)\n", failures ? "FAIL" : "PASS", failures);
     return failures != 0;

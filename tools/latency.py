@@ -49,7 +49,7 @@ def read_latencies(paths, min_delay_ns):
     skipped = 0
     for path in paths:
         with open(path, newline="") as f:
-            for row in csv.DictReader(f):
+            for row in csv.DictReader(l for l in f if not l.startswith("#")):  # racetrack's run header
                 if (row.get("result") != "OK" or not (row.get("pi_delay_ns") or "").strip()
                         or int(row["delay_ns"]) < min_delay_ns):
                     skipped += 1

@@ -1041,6 +1041,13 @@ static int cluster_failover(struct cluster *c, const struct options *o, struct r
     fprintf(progress, "%s %d replaced by %s %d after %lld us\n", c->label, old, ready ? "standby" : "cold start",
             c->pid, us);
     add_restart(r, us);
+    if (o->hot >= 2) {
+        /* -HH (diagnostic): wait for the next standby before the next shot, so no spawn overlaps a
+         * shot. Not part of the failover time above. Tells whether the background spawn moves the race. */
+        pthread_mutex_lock(&hot.lock);
+        (void)hot_wait_ready(CONNECT_MS);
+        pthread_mutex_unlock(&hot.lock);
+    }
     return 0;
 }
 
@@ -1583,7 +1590,7 @@ static void parse_args(int argc, char **argv, struct options *o)
             }
             break;
         case 'd': o->daemon = 1; break;
-        case 'H': o->hot = 1; break;
+        case 'H': o->hot++; break;  /* -HH: also wait for the next standby before the next shot */
         case 'A': o->adaptive = 1; break;
         case 'Q': o->quick = 1; break;
         case 'R': o->resolution_ns = strtoll(optarg, NULL, 0); break;

@@ -31,7 +31,8 @@ $(OUT)/sensorlog: $(OBJ)/targets/sensorlog/sensorlog.o $(MARKER_LIB)
 # skips the dynamic loader, ~0.3 ms of the ~0.8 ms on the Pi (results/speed2). The default stays dynamic.
 $(OUT)/cluster-static: $(OBJ)/cluster/cluster.o $(MARKER_LIB)
 	$(CC) $(LDFLAGS) -static -o $@ $^
-$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(OBJ)/racetrack/opts.o $(COMMON_OBJS) $(OBJ)/libmarker/marker_proto.o \
+$(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(OBJ)/racetrack/opts.o \
+                  $(OBJ)/racetrack/spawn_env.o $(COMMON_OBJS) $(OBJ)/libmarker/marker_proto.o \
                   $(OBJ)/common/inj_pio.o $(OBJ)/common/rp1_pio.o $(OBJ)/common/rp1_fw.o
 $(OUT)/racetrack: LDLIBS = -lm
 # The version in the result files' header (# racetrack <version> <argv>): git describe, rewritten
@@ -53,12 +54,17 @@ $(OBJ)/%.o: src/%.c $(HEADERS)
 
 # Host-side unit test of the adaptive search (plain gcc, no QNX): a simulated noisy race.
 HOSTCC = gcc
-test-host: build/host/adaptive_test build/host/marker_proto_test build/host/sensorlog_test build/host/opts_test
+test-host: build/host/adaptive_test build/host/marker_proto_test build/host/sensorlog_test build/host/opts_test build/host/spawn_env_test
 	build/host/adaptive_test
 	build/host/opts_test
 	sh tools/csv-header-test.sh
 	build/host/marker_proto_test
 	build/host/sensorlog_test
+	build/host/spawn_env_test
+
+build/host/spawn_env_test: test/spawn_env_test.c src/racetrack/spawn_env.c src/racetrack/spawn_env.h src/libmarker/racetrack/marker_proto.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -Wall -Wextra -Isrc/racetrack -Isrc/libmarker -o $@ test/spawn_env_test.c src/racetrack/spawn_env.c
 
 build/host/adaptive_test: test/adaptive_test.c src/racetrack/adaptive.c src/racetrack/quick.c src/racetrack/adaptive.h
 	@mkdir -p $(dir $@)

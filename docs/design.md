@@ -252,3 +252,44 @@ into the new buffer, and while it waits its priority 30 is lent to the main thre
 the rest of the publish and nothing at 21-29 can stretch it. Every delay is OK. It is a different
 QNX fix from the cluster's (interrupt as a queued pulse): there the event must not be lost, here
 the data must not be shared unprotected.
+
+## Experiment: hot standby (`racetrack -H`, branch experiment/hot-standby, not merged)
+
+Question: how much of the ~10 ms between a crash and the next served cycle is process start and
+setup, and how much is left if a second cluster is already started? A naive crash costs: crash
+detection (MsgSend fails), process creation and loading, `rt_open()` (I/O privileges, RP1 mapping,
+three `gpio-rp1` runs through `system()`), interrupt attach, `name_attach()`, racetrack's `name_open()`
+retry loop.
+
+With `-H` racetrack keeps a standby instance beside the active one:
+
+- **Spawned as a standby** (`RACETRACK_STANDBY=1`): it does its whole setup (process, `ThreadCtl`, RP1
+  mapping, channel, threads, `name_attach()`), but leaves alone what the active instance owns:
+  the pins (no `gpio-rp1`, which would drive the marker and LED low under it), the GIC edge
+  configuration, the LED (`rt_led()` only remembers) and the wake interrupt.
+- **Why no interrupt in the standby:** GIC 160 is one level for all of GPIO bank 0. With
+  `InterruptAttachEvent()` each attacher gets each interrupt and the level stays masked until every
+  attacher has unmasked; and whoever acknowledges the latched edge first takes it from the others. A
+  second attacher would change the race being measured. The library defers the attach to activation:
+  a `SIGEV_INTR` attach (naive cluster, sensorlog) blocks its own thread until then, because the
+  thread that waits must be the one that attaches; a pulse (fixed cluster) is attached by the thread
+  that receives the activation.
+- **Own names:** every instance gets `<service>-h<n>`. A new instance never has to take over a name
+  that a dying process still holds, and racetrack never connects to a dying one by mistake.
+- **Ready means connected:** racetrack's helper thread (priority 10, below racetrack's 15) spawns the
+  standby and polls `name_open()` every 250 us; the name exists only after the setup, and the
+  connect is answered by the standby's own `MsgReceive()` loop.
+- **Failover:** the MsgSend of the crashed shot fails; racetrack collects the dead process
+  (`waitpid`), because its interrupt attachment goes with it and may still hold the level masked (the
+  naive cluster dies between `InterruptWait()` and `InterruptUnmask()`; `_NTO_INTR_FLAGS_TRK_MSK`
+  undoes its masks at detach; cold restarts rely on the same). Then `RT_ACTIVATE` over the
+  connection opened beforehand: the standby attaches the interrupt and replies. Only then the helper
+  spawns the next standby, in the background while the sweep goes on.
+- **Fallbacks:** no standby ready yet: wait for it (counted as "not ready in time"); none comes up or
+  the activation fails: a cold start under the next name (counted).
+
+Output: the usual `restart (hot standby) n: min avg max` line (crash seen -> standby armed, the same
+end point as a cold restart's "connected"), and a `hot standby:` block with failovers, not-ready
+count, cold starts, the reap and activate parts, and the background respawn time; all also in `-J`.
+A `-P` target needs the library from this branch and must not wait for its `SIGEV_INTR` thread's
+attach before `rt_service_attach()` while `rt_is_standby()` (the cluster and sensorlog do so).

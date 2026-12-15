@@ -22,6 +22,8 @@
  * With -d it serves /dev/racetrack instead (device.c): write commands, read the status.
  * By default racetrack spawns the cluster and respawns it after a crash. With -S slm owns it
  * (image/slm-racetrack.xml): racetrack only reconnects and reports how long the restart took.
+ * With -H (experiment, hot standby) a second instance waits fully started and takes over after a
+ * crash; the next one is spawned in the background (see "-H: hot standby" below).
  *
  * The GPIO22 status LED is on while a cluster serves. A crashed cluster can't switch it off (the pin
  * keeps its level), so racetrack does when a MsgSend fails, in both modes.
@@ -53,6 +55,7 @@
 #include "inj_pio.h"
 #include "racetrack.h"
 #include "rp1.h"
+#include "spawn_env.h"
 
 #define MY_PRIO            15
 #define CONNECT_MS         2000      /* for a cluster we spawned */
@@ -506,8 +509,6 @@ static const char *spawn_target_args(const struct options *o, char **argv)
     for (int i = 0; i < o->n_target_args; i++)
         argv[argc++] = o->target_args[i];
     argv[argc] = NULL;
-    setenv(RT_WAKE_PIN_ENV, use_pio ? "23" : "27", 1);
-    setenv(RT_SERVICE_ENV, o->service, 1);
     return o->target_path;
 }
 
@@ -529,14 +530,48 @@ static const char *spawn_cluster_args(const struct options *o, char **argv)
     return o->cluster_path;
 }
 
-static int cluster_spawn(struct cluster *c, const struct options *o)
+#define SPAWN_ENV_MAX 256
+
+/* One spawn at a time: with -H the standby helper thread spawns while the main thread may fall back to
+ * a cold start, and both the -F (nocore) RLIMIT_CORE switch and the environment are process-wide. */
+static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Spawn the target; *t_spawned (if not NULL) is ClockCycles() when posix_spawn() returned.
+ * instance NULL: as always, the settings for the child go into our own environment. With -H,
+ * instance is the instance's own service name and the environment is built for the child instead
+ * (spawn_env()), so the standby helper thread can spawn while the main thread runs; standby sets
+ * RACETRACK_STANDBY=1, else it is removed. */
+static int spawn_process(const struct options *o, const char *instance, int standby, pid_t *pid,
+                         uint64_t *t_spawned)
 {
     char *argv[MAX_TARGET_ARGS + 6];
-    if (opt_on(o, OPT_PINCHECK))  /* the marker library skips gpio-rp1 when the pins are already set up */
-        setenv(RT_FAST_PINS_ENV, "1", 1);
-    else
-        unsetenv(RT_FAST_PINS_ENV);
+    int pincheck = opt_on(o, OPT_PINCHECK);  /* the marker library skips gpio-rp1 when the pins are set up */
+    pthread_mutex_lock(&spawn_lock);
     const char *path = o->target_path ? spawn_target_args(o, argv) : spawn_cluster_args(o, argv);
+    char *const *envp = environ;
+    char *env[SPAWN_ENV_MAX], service[128];
+    if (instance == NULL) {
+        if (pincheck)
+            setenv(RT_FAST_PINS_ENV, "1", 1);
+        else
+            unsetenv(RT_FAST_PINS_ENV);
+        if (o->target_path) {
+            setenv(RT_WAKE_PIN_ENV, use_pio ? "23" : "27", 1);
+            setenv(RT_SERVICE_ENV, o->service, 1);
+        }
+    } else {
+        snprintf(service, sizeof service, "%s=%s", RT_SERVICE_ENV, instance);
+        char *changes[] = { service, standby ? RT_STANDBY_ENV "=1" : RT_STANDBY_ENV,
+                            pincheck ? RT_FAST_PINS_ENV "=1" : RT_FAST_PINS_ENV,
+                            use_pio ? RT_WAKE_PIN_ENV "=23" : RT_WAKE_PIN_ENV "=27" };
+        int n_changes = o->target_path ? 4 : 3;  /* the cluster gets its pin as -w */
+        if (spawn_env(env, SPAWN_ENV_MAX, environ, changes, n_changes) == -1) {
+            pthread_mutex_unlock(&spawn_lock);
+            fprintf(stderr, "racetrack: environment too large to spawn %s\n", path);
+            return -1;
+        }
+        envp = env;
+    }
     /* The child would inherit the caller's signal mask; the /dev/racetrack worker blocks SIGTERM,
      * and cluster_stop() relies on it.
      * The child gets its own process group (pgroup 0 = its pid): in racetrack's group, a Ctrl-C at the
@@ -556,7 +591,7 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
     /* -F (nocore): no core dump for the target. dumper writes one on every crash (~3 ms, the process
      * is not gone until it is written; speed2 E6). A child inherits its resource limits, so lower
      * RLIMIT_CORE to 0 ("no core file", QNX setrlimit()) around the spawn only; dumper stays on for
-     * every other process, racetrack included. */
+     * every other process, racetrack included. With -H this covers the standbys too (spawned here). */
     struct rlimit core_saved;
     int core_off = opt_on(o, OPT_NOCORE) && getrlimit(RLIMIT_CORE, &core_saved) == 0;
     if (core_off) {
@@ -565,10 +600,12 @@ static int cluster_spawn(struct cluster *c, const struct options *o)
         if (setrlimit(RLIMIT_CORE, &none) == -1)
             core_off = 0;
     }
-    int rc = posix_spawn(&c->pid, path, &fa, &attr, argv, environ);
+    int rc = posix_spawn(pid, path, &fa, &attr, argv, envp);
     if (core_off)
         (void)setrlimit(RLIMIT_CORE, &core_saved);
-    c->t_spawned = ClockCycles();
+    if (t_spawned)
+        *t_spawned = ClockCycles();
+    pthread_mutex_unlock(&spawn_lock);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
@@ -643,7 +680,7 @@ static int cluster_start(struct cluster *c, const struct options *o)
     if (o->external)
         rc = cluster_connect(c, CONNECT_SLM_MS + (int)o->demo_ms, poll);
     else
-        rc = cluster_spawn(c, o) == -1 ? -1 : cluster_connect(c, CONNECT_MS, poll);
+        rc = spawn_process(o, NULL, 0, &c->pid, &c->t_spawned) == -1 ? -1 : cluster_connect(c, CONNECT_MS, poll);
     if (rc == 0)
         rp1_led_set(1);
     return rc;
@@ -702,10 +739,317 @@ static void add_restart(struct restarts *r, long long us)
     r->n++;
 }
 
+/* ---- -H: hot standby ----
+ *
+ * Besides the active instance a second one is kept started and waiting: spawned with
+ * RACETRACK_STANDBY=1 under its own name <service>-h<n>, so it does all of its setup (process, I/O
+ * privileges, RP1 mapping, channel, threads, name) but leaves the pins and the wake interrupt to the
+ * active one (racetrack/marker.h). It is ready when name_open() gets through: the name is published
+ * after the setup, and the connect itself is answered by its MsgReceive() loop.
+ *
+ * After a crash (cluster_failover()): collect the dead instance first (waitpid), because its
+ * interrupt attach goes with the process and may still hold GIC 160 masked (the naive cluster dies
+ * between InterruptWait() and InterruptUnmask(); _NTO_INTR_FLAGS_TRK_MSK unmasks at detach), then
+ * RT_ACTIVATE to the standby over the connection opened beforehand. Its reply says the wake
+ * interrupt is attached, so the next RT_CYCLE goes to a cluster as ready as a freshly started one.
+ * Only then a helper thread (below racetrack's priority) spawns the next standby, in the background.
+ * Unique names mean no instance ever waits for the name of a dying one. */
+
+#define HELPER_PRIO      10
+#define STANDBY_POLL_US  250   /* the helper's name_open() retry: also the resolution of the respawn time */
+
+enum sb_state { SB_NONE, SB_WANTED, SB_STARTING, SB_READY, SB_FAILED };
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;       /* state changes, quit */
+    pthread_t helper;
+    int helper_running;
+    int quit;
+    enum sb_state state;
+    const struct options *o;
+    unsigned next_n;           /* instance number of the next spawn */
+    pid_t pid;                 /* SB_READY: the standby and its connection */
+    int coid;
+    char name[96];
+    char active_name[96];      /* the active instance's name (struct cluster points to it) */
+    struct restarts respawn;   /* standby spawn -> connectable, us (in the background) */
+    struct restarts reap;      /* failover: crash seen -> dead instance collected, us */
+    struct restarts activate;  /* failover: RT_ACTIVATE round trip, us */
+    int not_ready;             /* crashes that found no ready standby and had to wait for it */
+    int cold;                  /* crashes that fell back to a cold start */
+    int failed;                /* standbys that never became ready */
+} hot = { .lock = PTHREAD_MUTEX_INITIALIZER, .coid = -1, .pid = -1 };
+
+/* The helper reads stop_requested and quit without the lock: an int read, at worst one poll late. */
+static int helper_should_stop(void)
+{
+    return stop_requested || *(volatile int *)&hot.quit;
+}
+
+/* name_open() until the standby answers; -1 if it exits (then *pid is -1: already collected) or the
+ * time is up. */
+static int standby_connect(const char *name, pid_t *pid)
+{
+    uint64_t deadline = now_ms() + CONNECT_MS;
+    while (!helper_should_stop()) {
+        int coid = name_open(name, 0);
+        if (coid != -1)
+            return coid;
+        if (waitpid(*pid, NULL, WNOHANG) == *pid) {
+            fprintf(stderr, "racetrack: standby %s exited during startup\n", name);
+            *pid = -1;
+            return -1;
+        }
+        if (now_ms() >= deadline) {
+            fprintf(stderr, "racetrack: standby %s not connectable after %d ms\n", name, CONNECT_MS);
+            return -1;
+        }
+        usleep(STANDBY_POLL_US);
+    }
+    return -1;
+}
+
+static void standby_discard(pid_t pid, int coid)
+{
+    if (coid != -1)
+        name_close(coid);
+    if (pid > 0) {
+        kill(pid, SIGTERM);  /* a standby's handler leaves the LED alone */
+        waitpid(pid, NULL, 0);
+    }
+}
+
+static void *standby_helper(void *arg)
+{
+    (void)arg;
+    /* SIGINT/SIGTERM go to the main thread, whose blocking calls they must interrupt (EINTR). The
+     * children get an empty mask from spawn_process() all the same. */
+    sigset_t stop;
+    sigemptyset(&stop);
+    sigaddset(&stop, SIGINT);
+    sigaddset(&stop, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop, NULL);
+    pthread_mutex_lock(&hot.lock);
+    for (;;) {
+        while (!hot.quit && hot.state != SB_WANTED)
+            pthread_cond_wait(&hot.cond, &hot.lock);
+        if (hot.quit)
+            break;
+        hot.state = SB_STARTING;
+        unsigned n = hot.next_n++;
+        pthread_mutex_unlock(&hot.lock);
+
+        char name[sizeof hot.name];
+        pid_t pid = -1;
+        int coid = -1;
+        uint64_t t0 = now_us();
+        if (rt_instance_name(name, sizeof name, hot.o->service, n) != -1 && spawn_process(hot.o, name, 1, &pid, NULL) == 0)
+            coid = standby_connect(name, &pid);
+        long long us = (long long)(now_us() - t0);
+
+        pthread_mutex_lock(&hot.lock);
+        if (coid != -1 && !hot.quit) {
+            hot.pid = pid;
+            hot.coid = coid;
+            memcpy(hot.name, name, sizeof name);
+            hot.state = SB_READY;
+            add_restart(&hot.respawn, us);
+        } else {
+            pthread_mutex_unlock(&hot.lock);
+            standby_discard(pid, coid);
+            pthread_mutex_lock(&hot.lock);
+            if (!hot.quit) {
+                hot.failed++;
+                hot.state = SB_FAILED;
+            }
+        }
+        pthread_cond_broadcast(&hot.cond);
+    }
+    pthread_mutex_unlock(&hot.lock);
+    return NULL;
+}
+
+static void hot_want_standby(void)
+{
+    pthread_mutex_lock(&hot.lock);
+    hot.state = SB_WANTED;
+    pthread_cond_broadcast(&hot.cond);
+    pthread_mutex_unlock(&hot.lock);
+}
+
+/* Wait (lock held) until the helper has a standby or gave up; 1 if one is ready. */
+static int hot_wait_ready(int timeout_ms)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+    deadline.tv_nsec %= 1000000000L;
+    while ((hot.state == SB_WANTED || hot.state == SB_STARTING) && !stop_requested)
+        if (pthread_cond_timedwait(&hot.cond, &hot.lock, &deadline) == ETIMEDOUT)
+            break;
+    return hot.state == SB_READY;
+}
+
+/* Start an active instance the ordinary way (spawn, connect), under the next instance name: at the
+ * start of a sweep, and when no standby can take over. */
+static int hot_cold_start(struct cluster *c, const struct options *o)
+{
+    pthread_mutex_lock(&hot.lock);
+    unsigned n = hot.next_n++;
+    pthread_mutex_unlock(&hot.lock);
+    if (rt_instance_name(hot.active_name, sizeof hot.active_name, o->service, n) == -1) {
+        fprintf(stderr, "racetrack: service name '%s' too long for -H\n", o->service);
+        return -1;
+    }
+    c->name = hot.active_name;
+    if (spawn_process(o, hot.active_name, 0, &c->pid, &c->t_spawned) == -1 ||
+        cluster_connect(c, CONNECT_MS, opt_on(o, OPT_POLL)) == -1)
+        return -1;
+    rp1_led_set(1);
+    return 0;
+}
+
+/* The first active instance, the helper thread, the first standby (waited for, so the sweep starts
+ * with one ready; a missing one is only a warning: crashes then fall back to cold starts). */
+static int hot_start(struct cluster *c, const struct options *o)
+{
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&hot.cond, &ca);
+    pthread_condattr_destroy(&ca);
+    hot.o = o;
+    if (hot_cold_start(c, o) == -1)
+        return -1;
+
+    pthread_attr_t attr;
+    struct sched_param param = { .sched_priority = HELPER_PRIO };
+    pthread_attr_init(&attr);
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+    pthread_attr_setschedparam(&attr, &param);
+    int rc = pthread_create(&hot.helper, &attr, standby_helper, NULL);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        fprintf(stderr, "racetrack: -H helper thread: %s\n", strerror(rc));
+        return -1;
+    }
+    hot.helper_running = 1;
+    hot_want_standby();
+    pthread_mutex_lock(&hot.lock);
+    if (!hot_wait_ready(CONNECT_MS))
+        fprintf(stderr, "racetrack: -H: no standby ready at the start, crashes may need cold starts\n");
+    else
+        fprintf(progress, "hot standby: %s ready (pid %d) beside %s\n", hot.name, hot.pid, hot.active_name);
+    pthread_mutex_unlock(&hot.lock);
+    return 0;
+}
+
+/* Stop the helper and the standby (the active instance is cluster_stop()'s). */
+static void hot_stop(void)
+{
+    if (hot.helper_running) {
+        pthread_mutex_lock(&hot.lock);
+        hot.quit = 1;
+        pthread_cond_broadcast(&hot.cond);
+        pthread_mutex_unlock(&hot.lock);
+        pthread_join(hot.helper, NULL);
+        hot.helper_running = 0;
+    }
+    if (hot.state == SB_READY)
+        standby_discard(hot.pid, hot.coid);
+    hot.state = SB_NONE;
+    hot.pid = -1;
+    hot.coid = -1;
+}
+
+static void print_stat(FILE *f, const char *label, const struct restarts *r)
+{
+    if (r->n > 0)
+        fprintf(f, "  %-9s n %4d  min %7lld  avg %7lld  max %7lld us\n", label, r->n, r->min_us,
+                r->sum_us / r->n, r->max_us);
+}
+
+static void hot_print(FILE *f)
+{
+    fprintf(f, "hot standby: failovers %d, standby not ready in time %d, cold starts %d, standbys failed %d\n",
+            hot.activate.n, hot.not_ready, hot.cold, hot.failed);
+    print_stat(f, "reap", &hot.reap);
+    print_stat(f, "activate", &hot.activate);
+    print_stat(f, "respawn", &hot.respawn);
+    fprintf(f, "  (reap: crash seen -> dead instance collected; activate: RT_ACTIVATE round trip;\n"
+               "   respawn: next standby spawned -> connectable, in the background)\n");
+}
+
+/* -H, after a failed MsgSend: collect the dead instance, activate the standby, have the next one
+ * spawned. Falls back to a cold start if no standby comes up in time or the activation fails. */
+static int cluster_failover(struct cluster *c, const struct options *o, struct restarts *r)
+{
+    pid_t old = c->server;
+    uint64_t t0 = ClockCycles();
+    if (c->pid > 0)
+        kill(c->pid, SIGKILL);
+    cluster_reap(c);  /* waitpid: its interrupt attach is gone with it */
+    uint64_t t_reaped = now_us();
+
+    pthread_mutex_lock(&hot.lock);
+    int ready = hot.state == SB_READY;
+    if (!ready) {
+        hot.not_ready++;
+        ready = hot_wait_ready(CONNECT_MS);
+    }
+    if (ready) {
+        c->pid = c->server = hot.pid;
+        c->coid = hot.coid;
+        memcpy(hot.active_name, hot.name, sizeof hot.name);
+        c->name = hot.active_name;
+        hot.state = SB_NONE;
+        hot.pid = -1;
+        hot.coid = -1;
+    }
+    pthread_mutex_unlock(&hot.lock);
+
+    uint64_t t_act = now_us(), t_done = t_act;
+    if (ready) {
+        rt_activate_msg_t msg = rt_activate_request();
+        if (MsgSend(c->coid, &msg, sizeof msg, NULL, 0) == -1) {
+            fprintf(stderr, "racetrack: activating standby %s: %s (a -P target needs the -H library)\n",
+                    c->name, strerror(errno));
+            cluster_stop(c);
+            ready = 0;
+        }
+        t_done = now_us();
+    }
+    if (!ready) {
+        if (stop_requested)
+            return -1;
+        hot.cold++;
+        if (hot_cold_start(c, o) == -1)
+            return -1;
+        t_done = now_us();
+    } else {
+        rp1_led_set(1);
+        add_restart(&hot.reap, (long long)(t_reaped - c->lost_us));
+        add_restart(&hot.activate, (long long)(t_done - t_act));
+    }
+    hot_want_standby();  /* the next standby, while the sweep goes on */
+    tb_add(PH_RESTART, t0);
+    long long us = (long long)(t_done - c->lost_us);
+    fprintf(progress, "%s %d replaced by %s %d after %lld us\n", c->label, old, ready ? "standby" : "cold start",
+            c->pid, us);
+    add_restart(r, us);
+    return 0;
+}
+
 /* After a failed MsgSend: the cluster is dead (or hung), so make sure, collect it, start a new one
  * (with -S: wait for slm to start it). Records the time since the crashed shot ended (c->lost_us). */
 static int cluster_restart(struct cluster *c, const struct options *o, struct restarts *r)
 {
+    if (o->hot)
+        return cluster_failover(c, o, r);
     pid_t old = c->server;
     uint64_t t0 = ClockCycles();
     c->t_kill = t0;
@@ -1030,7 +1374,8 @@ int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts
               struct restarts *restarts)
 {
     struct cluster c = { .name = o->service, .label = o->label, .pid = -1, .server = -1, .coid = -1 };
-    if (cluster_start(&c, o) == -1) {
+    if ((o->hot ? hot_start(&c, o) : cluster_start(&c, o)) == -1) {
+        hot_stop();
         cluster_stop(&c);
         return -1;
     }
@@ -1040,13 +1385,18 @@ int run_sweep(const struct options *o, shot_fn on_shot, void *arg, struct counts
     uint64_t t0 = ClockCycles();
     int rc = o->adaptive ? hunt(&c, o, on_shot, arg, total, restarts) : sweep(&c, o, on_shot, arg, total, restarts);
     uint64_t wall = ClockCycles() - t0;
+    hot_stop();
     cluster_stop(&c);
     if (!o->daemon) {
         tb_print(progress, wall);
+        if (o->hot)
+            hot_print(progress);
         if (o->adaptive && o->summary_path) {
             FILE *f = fopen(o->summary_path, "a");
             if (f) {
                 tb_print(f, wall);
+                if (o->hot)
+                    hot_print(f);
                 fclose(f);
             }
         }
@@ -1101,6 +1451,9 @@ static void usage(const char *prog)
             "      after this long instead of 20 ms; does not change the race (the wake comes within ~35 us).\n"
             "      At least the last delay + 50 us (e.g. -W 100 for sweeps to 50 us); up to 2000 the\n"
             "      cluster polls for the wake instead of sleeping to the next 1 ms tick\n"
+            "  -H  hot standby: keep a second, started instance waiting (no wake interrupt yet) and switch\n"
+            "      to it after a crash, then spawn the next one in the background; prints failover and\n"
+            "      respawn times. Not with -S, -d or -D; a -P target must use this marker library\n"
             "  -F  harness fast path for restarts, NOT the restart as originally measured: the target's\n"
             "      marker library skips gpio-rp1 when the pins are already set up (pincheck), racetrack\n"
             "      polls name_open() every 50 us instead of sleeping 1, 2, 4 .. ms (poll), and the target\n"
@@ -1215,7 +1568,7 @@ static void parse_args(int argc, char **argv, struct options *o)
     argv[argc] = NULL;
     char bad[32];
     unsigned mask, on = 0, off = 0;
-    while ((opt = getopt(argc, argv, "dSTAQXFm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:P:N:O:Z:")) != -1) {
+    while ((opt = getopt(argc, argv, "dSTAQXFHm:i:I:s:e:t:r:o:a:b:c:D:R:J:K:W:P:N:O:Z:")) != -1) {
         switch (opt) {
         case 'O':  /* several -O or -Z add up */
         case 'Z':
@@ -1230,6 +1583,7 @@ static void parse_args(int argc, char **argv, struct options *o)
             }
             break;
         case 'd': o->daemon = 1; break;
+        case 'H': o->hot = 1; break;
         case 'A': o->adaptive = 1; break;
         case 'Q': o->quick = 1; break;
         case 'R': o->resolution_ns = strtoll(optarg, NULL, 0); break;
@@ -1281,6 +1635,8 @@ static void parse_args(int argc, char **argv, struct options *o)
         usage(argv[0]);
     if (o->quick && !o->adaptive)
         usage(argv[0]);
+    if (o->hot && (o->external || o->daemon || o->demo_ms))
+        usage(argv[0]);  /* -H spawns its own instances, for sweeps from the command line */
     if (o->adaptive) {  /* defaults for the coarse step, shots per probe (-Q: per edge), resolution */
         if (o->step_ns == 0)
             o->step_ns = o->quick ? 3000 : 2000;
@@ -1359,6 +1715,15 @@ static int pio_injector_start(const struct options *o)
     return 0;
 }
 
+static void print_restarts(FILE *f, const struct options *o, const struct restarts *r)
+{
+    if (r->n > 0)
+        fprintf(f, "restart (%s) %d: min %lld avg %lld max %lld us%s%s\n",
+                o->external ? "slm" : o->hot ? "hot standby" : "racetrack", r->n, r->min_us, r->sum_us / r->n,
+                r->max_us, o->demo_ms > 0 ? " (DEMO MODE: includes the demo delay, not real restart time)" : "",
+                fast_any(o) ? " (-F: harness overhead removed, not the restart as originally measured)" : "");
+}
+
 int main(int argc, char **argv)
 {
     struct options o;
@@ -1399,10 +1764,13 @@ int main(int argc, char **argv)
     if (csv != stdout)
         fclose(csv);
     print_counts(rc ? "stopped, total:" : "done, total:", &total);
-    if (restarts.n > 0)
-        fprintf(progress, "restart (%s) %d: min %lld avg %lld max %lld us%s%s\n", o.external ? "slm" : "racetrack",
-                restarts.n, restarts.min_us, restarts.sum_us / restarts.n, restarts.max_us,
-                o.demo_ms > 0 ? " (DEMO MODE: includes the demo delay, not real restart time)" : "",
-                fast_any(&o) ? " (-F: harness overhead removed, not the restart as originally measured)" : "");
+    print_restarts(progress, &o, &restarts);
+    if (o.adaptive && o.summary_path) {  /* with the -A summary too, so -H and cold runs compare there */
+        FILE *f = fopen(o.summary_path, "a");
+        if (f) {
+            print_restarts(f, &o, &restarts);
+            fclose(f);
+        }
+    }
     return 0;
 }

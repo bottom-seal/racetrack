@@ -23,7 +23,7 @@ all: $(MARKER_LIB) $(PROGRAMS) $(TARGETS) $(OUT)/cluster-static
 
 $(MARKER_LIB): $(MARKER_OBJS)
 	rm -f $@
-	$(AR) rcs $@ $^
+	$(AR) rcsD $@ $^   # D: no timestamps, so the archive is reproducible
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(MARKER_LIB)
 $(OUT)/sensorlog: $(OBJ)/targets/sensorlog/sensorlog.o $(MARKER_LIB)

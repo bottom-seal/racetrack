@@ -121,6 +121,18 @@ A plain `racetrack` run uses no speed-ups, so by default it measures the program
 
 Together they take a full map from 3.87 s to about 0.2 s with the same borders, and `--fast -Q` maps the cluster in about 40 ms. A check that short can run at boot or on every build, not only in the lab. Data: [results/speed2/](results/speed2/), [results/v2-stretch/](results/v2-stretch/), [results/hot-standby/summary.md](results/hot-standby/summary.md), [results/card-check/summary.md](results/card-check/summary.md), and [docs/design.md](docs/design.md) for every option and its side effect.
 
+How to turn them on (all off by default):
+
+```sh
+racetrack -m naive -I pio -A -s 0 -e 30000                    # default: no speed-ups
+racetrack -m naive -I pio -A --fast -s 0 -e 30000             # -X, -F, -O threads,overlap and a short -W
+racetrack -m naive -I pio -A --fast -Q -s 0 -e 30000          # plus the quick search
+racetrack -m naive -I pio -A --fast -Z threads -s 0 -e 30000  # --fast, but one optimization turned back off
+racetrack -m naive -I pio -A --fast -HH -c /usr/bin/cluster-static -s 0 -e 30000  # plus hot standby and the static build
+```
+
+Each one can also be turned on alone: `-X`, `-F`, `-W <us>`, `-Q`, `-HH`, or `-O <name>` with `pincheck`, `poll`, `nocore` (the three parts of `-F`), `overlap` or `threads`. `-Z <name>` takes the same names. Every results file starts with a `#` line that records the full command and which optimizations were on. The full list, with each option's side effect, is in [docs/setup.md](docs/setup.md#speed-options) and [docs/design.md](docs/design.md); `racetrack` with no arguments prints it too.
+
 Where a crash-and-restart used to take about 13 ms, only about 0.7 ms of that was QNX itself: spawn 0.23 ms, loading 0.31 ms, teardown 0.10 ms, `name_attach` 0.02 ms. The rest was our own harness (about 9 ms) and the core dump (about 3 ms).
 
 ## How it works

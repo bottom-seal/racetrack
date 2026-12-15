@@ -198,6 +198,10 @@ static int rt_activate(void)
             return -1;
         }
     }
+    /* The instance that died usually crashed inside its marked region, so the marker is still high.
+     * A cold start drives it low in rp1_setup_pins(); without this the first cycle's rt_mark() makes
+     * no rising edge, the injector never fires and the shot comes out NOWAKE (seen on the Pi). */
+    rp1_marker_set(0);
     int rc;
     if (sb_deferred) {
         rc = wake_attach_now(&sb_event);

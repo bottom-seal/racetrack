@@ -19,7 +19,7 @@ TARGETS     = $(OUT)/sensorlog
 MARKER_LIB  = $(OUT)/libracetrack-marker.a
 MARKER_OBJS = $(OBJ)/libmarker/marker.o $(OBJ)/libmarker/marker_proto.o $(COMMON_OBJS)
 
-all: $(MARKER_LIB) $(PROGRAMS) $(TARGETS)
+all: $(MARKER_LIB) $(PROGRAMS) $(TARGETS) $(OUT)/cluster-static
 
 $(MARKER_LIB): $(MARKER_OBJS)
 	rm -f $@
@@ -27,6 +27,10 @@ $(MARKER_LIB): $(MARKER_OBJS)
 
 $(OUT)/cluster: $(OBJ)/cluster/cluster.o $(MARKER_LIB)
 $(OUT)/sensorlog: $(OBJ)/targets/sensorlog/sensorlog.o $(MARKER_LIB)
+# The same cluster linked statically (opt-in variant, `racetrack -c .../cluster-static`): a restart
+# skips the dynamic loader, ~0.3 ms of the ~0.8 ms on the Pi (results/speed2). The default stays dynamic.
+$(OUT)/cluster-static: $(OBJ)/cluster/cluster.o $(MARKER_LIB)
+	$(CC) $(LDFLAGS) -static -o $@ $^
 $(OUT)/racetrack: $(OBJ)/racetrack/racetrack.o $(OBJ)/racetrack/device.o $(OBJ)/racetrack/adaptive.o $(OBJ)/racetrack/quick.o $(COMMON_OBJS) $(OBJ)/libmarker/marker_proto.o \
                   $(OBJ)/common/inj_pio.o $(OBJ)/common/rp1_pio.o $(OBJ)/common/rp1_fw.o
 $(OUT)/racetrack: LDLIBS = -lm

@@ -17,6 +17,8 @@ The SDP and the BSP come from myQNX under their own licences. They are not in th
 
 ## Build
 
+Start from a fresh clone, or run `make clean` first. A `build/` folder left from an older build can hold files that `make` does not rebuild, and those files will not match.
+
 ```sh
 source ~/qnx800/qnxsdp-env.sh && unset NAME
 git checkout <tag>

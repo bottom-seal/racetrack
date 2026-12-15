@@ -2,7 +2,7 @@
 #   source ~/qnx800/qnxsdp-env.sh && unset NAME && make -C image
 # Reuses the BSP install tree; nothing from the BSP is copied into this repo.
 
-BSP_ROOT ?= /home/lmz/bsp-rpi5-738
+BSP_ROOT ?= $(HOME)/bsp-rpi5-738
 # mkifs runs from the BSP images dir, so the buildfile's relative
 # [search=../install/...] paths resolve the same way as in the BSP Makefile.
 BSP_IMAGES := $(BSP_ROOT)/images

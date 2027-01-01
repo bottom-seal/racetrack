@@ -5,7 +5,7 @@
   <br>
   QNX 8.0 · Raspberry Pi 5 · no extra hardware needed
   <br>
-  Submitted to the <a href="https://qnx.devpost.com/">QNX Global Hackathon 2026</a>. Everything in this repo was created during the hackathon (November 2 to December 15, 2026).
+  Submitted to the <a href="https://qnx.devpost.com/">QNX Global Hackathon 2026</a>. Everything in this repo was created during the hackathon (November 2 to December 15, 2026), except the introduction video, added in January 2027.
 </p>
 
 <p align="center">
@@ -14,6 +14,12 @@
   <a href="docs/setup.md">Setup guide</a> ·
   <a href="marker/README.md">Marker library</a> ·
   <a href="../../releases/latest">Download</a>
+</p>
+
+<p align="center">
+  <a href="https://bottom-seal.github.io/racetrack/media/intro.mp4"><img src="docs/media/intro-poster.png" alt="Watch the Racetrack introduction video (1 min 12 s)" width="720"></a>
+  <br>
+  ▶ <a href="https://bottom-seal.github.io/racetrack/media/intro.mp4">Watch the introduction (1:12, with sound)</a>
 </p>
 
 ---
